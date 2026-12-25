@@ -1,0 +1,3 @@
+- `wpilib-2027.0.0-alpha-7-api.jar`：由官方 v2027.0.0-alpha-7 原始碼（commit 83df3ee）編譯，**只供檢查器比對型別**，不要放進機器人專案的依賴。內含少量替身類別（Epilogue、JSON 註解、EJML 單精度類別），不能拿來執行。
+- `vendor/`：檢查器找不到廠商 JAR 時，把 REVLib 或 Phoenix 6 的 Java JAR 放這裡。
+- 授權：WPILib 為 BSD 三條款，EJML、QuickBuffers 為 Apache 2.0。
