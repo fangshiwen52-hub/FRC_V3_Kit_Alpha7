@@ -8,7 +8,12 @@ import javax.lang.model.element.*;
 import javax.lang.model.type.*;
 import javax.tools.*;
 
-/** check api 類別名稱 [方法關鍵字]：列出官方 Alpha 7 真正的公開方法。 */
+/**
+ * 官方與廠商 API 即時查詢工具（對應 {@code check api 類別名稱 [方法關鍵字]}）。
+ *
+ * <p>檔案用途：直接從 Alpha 7 官方 API JAR 與專案已載入的廠商 JAR 讀取真實的建構子、列舉常數與公開方法簽名，
+ * 讓隊員與 AI 在不確定方法名稱或參數型別時可以直接查證，不要靠記憶猜測。
+ */
 final class ApiLookup {
   final V3Check.Project project;
 

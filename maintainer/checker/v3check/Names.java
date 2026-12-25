@@ -8,7 +8,16 @@ import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeMirror;
 
-/** 舊名稱 → Alpha 7 正確名稱。類別位置直接從官方 API 產生；人工對照表只放「換了做法」的項目。 */
+/**
+ * 2026→2027 與 Commands v2→v3 名稱索引與改名對照表。
+ *
+ * <p>檔案用途：
+ * <ul>
+ *   <li>啟動時掃描官方 API JAR 與廠商 JAR，建立所有公開類別的套件位置索引（供缺匯入與 {@code check api} 使用）。
+ *   <li>維護人工整理的「換了做法／改名」對照表（如 SubsystemBase、CommandGamepad、Swerve、REV/CTRE 2027 變更）。
+ *   <li>找不到方法時用編輯距離比對相近的真實方法名稱，避免 AI 憑空猜測。
+ * </ul>
+ */
 final class Names {
   private final Map<String, Set<String>> bySimple = new HashMap<>();
 

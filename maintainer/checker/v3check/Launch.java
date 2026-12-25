@@ -2,7 +2,12 @@ package v3check;
 
 import java.io.PrintStream;
 
-/** 用舊版位元組碼編譯，Java 太舊時才能印出看得懂的訊息。 */
+/**
+ * {@code v3check.jar} 的啟動入口（刻意以 Java 8 位元組碼編譯）。
+ *
+ * <p>檔案用途：如果使用者誤用舊版 Java（小於 JDK 25）執行 JAR，這個類別仍能正常載入並印出清楚的中文提醒，
+ * 告訴使用者去哪裡找 WPILib 內建的 JDK 25，而不是直接噴出難懂的 {@code UnsupportedClassVersionError}。
+ */
 public final class Launch {
   public static void main(String[] args) throws Exception {
     String v = System.getProperty("java.specification.version");

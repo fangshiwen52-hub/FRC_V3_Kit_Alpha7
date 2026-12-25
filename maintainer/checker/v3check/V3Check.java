@@ -16,9 +16,17 @@ import javax.tools.*;
 import org.wpilib.javacplugin.WPILibJavacPlugin;
 
 /**
- * FRC Commands v3 檢查器（WPILib 2027.0.0-alpha-7）。
+ * FRC Commands v3 靜態檢查器主引擎（WPILib 2027.0.0-alpha-7）。
  *
- * <p>先用 JDK 25 和官方 API 真的編譯，再依型別（不是文字比對）檢查 v3 架構問題。
+ * <p>檔案用途：
+ * <ol>
+ *   <li>讀取專案的 {@code build.gradle}（或 {@code .kts}）與 {@code vendordeps/*.json}，自動載入廠商 JAR。
+ *   <li>透過 JDK 25 {@link JavaCompiler} 掛載官方 {@link WPILibJavacPlugin} 進行真實編譯與型別分析。
+ *   <li>把英文編譯錯誤與改名問題翻譯成繁體中文的「問題＋改法」建議。
+ *   <li>以語法樹（AST）檢查編譯會過但實機會出事的 v3 陷阱（迴圈讓出、await 永不結束、搶機構、收尾、OpMode 綁定等）。
+ * </ol>
+ *
+ * <p>打包方式：在工具包根目錄執行 {@code python maintainer/build.py --all}。
  */
 public final class V3Check {
   enum Level {

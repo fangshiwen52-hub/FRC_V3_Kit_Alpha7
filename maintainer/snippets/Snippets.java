@@ -1,4 +1,7 @@
-// 規範書對照表裡的每個 v3 寫法都放在這裡編譯一次，確定不是憑記憶寫的。
+// 檔案用途：規範書對照表的「實編驗證檔」。
+// 規範書裡列出的每一個 Commands v3 寫法與 2027 改名 API 都集中在這裡用真實 JDK 25 + 官方 API JAR 編譯一次，
+// 確保文件裡的每一行範例都是能編譯通過的真實語法，而不是憑記憶寫的。
+// 執行方式：在工具包根目錄執行 python maintainer/build.py --test。
 import static org.wpilib.units.Units.Seconds;
 import java.util.function.DoubleSupplier;
 import org.wpilib.command3.*;

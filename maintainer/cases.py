@@ -1,4 +1,10 @@
-"""錯誤題庫：每題 (名稱, 預期規則或 None, 訊息或改法必須出現的字, 程式)。用法：python3 cases.py [REVLib.jar]"""
+"""FRC Commands v3 檢查器自動化回歸題庫（76 題錯誤題＋30 題正確題）。
+
+檔案用途：
+- 驗證檢查器能否正確抓出每種已知錯誤（BAD），且對合法的 v3 寫法零誤報（GOOD）。
+- 支援多執行緒平行執行；AI 出現新錯誤時，先在這裡新增一題確認漏檢，再修改 V3Check.java。
+用法：python maintainer/cases.py
+"""
 from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib

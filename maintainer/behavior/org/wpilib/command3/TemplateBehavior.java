@@ -10,7 +10,18 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import org.wpilib.system.RobotController;
 
-/** 用真正的 Alpha 7 排程器＋模擬馬達執行範本。套件名稱借用 command3 是為了替換 OpMode 來源，不需要 HAL。 */
+/**
+ * 範本程式的官方排程器行為測試（不需實體硬體或 HAL）。
+ *
+ * <p>檔案用途：實際以 WPILib 2027 Alpha 7 官方 {@link Scheduler} 搭配模擬馬達（SimMotor）和虛擬時鐘，
+ * 逐週期（每 20ms 一圈）驗證 {@code project/.frc-v3/templates} 裡所有機構、跨機構流程與 OpMode 的執行行為，
+ * 包含正常操作、飛輪／手臂卡住逾時、OpMode 重複啟用與關閉時自動還原預設指令，共 15 項測試。
+ *
+ * <p>為什麼套件名稱是 {@code org.wpilib.command3}：為了呼叫同套件的 {@code OpModeFetcher.setFetcher(...)}
+ * 模擬切換 OpMode，讓測試完全不依賴機器人底層 HAL。
+ *
+ * <p>執行方式：在工具包根目錄執行 {@code python maintainer/build.py --test}。
+ */
 public class TemplateBehavior {
   static long now = 0, mode = 0;
   static int failed = 0, count = 0;
