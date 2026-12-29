@@ -1,7 +1,7 @@
 # FRC WPILib Commands v3 開發規範書（2027 Alpha 7 版）
 
-**版本**：WPILib 2027.0.0-alpha-7、Java 25、Commands v3。廠商：REVLib 2027.0.0-alpha-7、Phoenix 6 26.70.0-alpha-2。
-**依據**：官方 v2027.0.0-alpha-7 原始碼、官方編譯外掛，以及用官方排程器實際執行的結果。
+**版本**：WPILib 2027.0.0-alpha-7、Java 25、Commands v3。廠商：REVLib 2027.0.0-alpha-7、Phoenix 6 26.70.0-alpha-2。檢查器另外支援 Alpha 8 與 2027.1-1 Beta（見第九章）。
+**依據**：官方原始碼、官方編譯外掛，以及用官方排程器實際執行的結果。
 **用途**：給 AI 讀，讓它寫出 v3 程式，不受訓練資料裡的 v2 影響。人也可以當教材看。
 
 ---
@@ -9,19 +9,20 @@
 ## 一、執行計畫
 
 ### 階段一：安裝（一次）
-- [ ] 把 `.frc-v3` 資料夾和你使用的 AI 規則檔放進專案根目錄（跟 `build.gradle` 同一層）。
+- [ ] 在工具包的 `project` 資料夾執行 `.frc-v3\check.bat install 機器人專案資料夾`，或手動把 `.frc-v3` 和你使用的 AI 規則檔複製到專案根目錄（跟 `build.gradle` 同一層）。
 - [ ] `vendordeps` 只留 Commands v3。官方規定 v2 和 v3 不能同時安裝。
 - [ ] 執行 `.frc-v3\check.bat`，確認看得到中文報告。
 - [ ] 推上 Git，隊員 Pull 後就有同一套規則。
 
 ### 階段二：移植 v2 程式
 - [ ] 一次只移植一個機構，順序是：馬達設定 → 機構 → 預設指令 → 按鍵 → 自動流程。
-- [ ] 每改完一個檔案就執行檢查器，「必改」歸零才進行下一個。
+- [ ] 每改完一個機構就執行 `.frc-v3\check.bat --only 機構檔名`，這個檔案的「必改」歸零才進行下一個。其他還沒移植的檔案有錯是正常的。
+- [ ] 全部移植完，不加 `--only` 再檢查一次。
 
 ### 階段三：驗收
-- [ ] 檢查器「必改 0」。
+- [ ] 檢查器「必改 0」、「沒檢查到 0」，每一項「請確認」都看過。
 - [ ] `gradlew build` 成功。
-- [ ] 模擬器測過按下、放開、停用再啟用。
+- [ ] 模擬器測過按下、放開、停用再啟用、停用時按按鍵、按著按鍵啟用。
 - [ ] 上機：架高輪子、低輸出、有人手放在停用鍵上。
 
 ---
@@ -29,13 +30,28 @@
 ## 二、AI 工作流程（必須照做）
 
 1. **先讀再寫**。讀要改的檔案和它用到的機構，沿用專案現有的根套件（`first.robot` 或 `frc.robot`）、資料夾和命名。
-2. **不確定就查，不要猜**。執行 `.frc-v3\check.bat api 類別名稱 [關鍵字]` 會列出 Alpha 7 真正有的方法。不能執行指令時看附錄 A；附錄沒有的，直接說「不確定，需要查證」。
-3. **只改需要改的地方**。一次處理一個檔案，不順手重寫其他檔案，不更動 CAN ID、馬達方向、電流上限。
-4. **寫完就檢查**。執行 `.frc-v3\check.bat`，照「改法」修正「必改」，最多三輪。三輪還沒好就停下來說明卡在哪裡，不要關掉檢查或刪掉功能來消除錯誤。
-5. **誠實回報**。用白話列出改了什麼、為什麼，並分開寫「已檢查」和「還沒驗證」。沒執行過的事不能說已通過。
-6. **教學說明**。最後用三點以內解釋：哪裡用 `fork`、哪裡用 `await`、機構由誰占用。
+2. **先問硬體，不要自己編**。新增機構或馬達前，向隊員確認 CAN ID、CAN 埠、馬達與控制器型號、轉動方向、齒輪比、電流上限、行程範圍。範本裡的數字都是示範。
+3. **不確定就查，不要猜**。執行 `.frc-v3\check.bat api 類別名稱 [關鍵字]` 會列出真正有的方法和欄位。不能執行指令時看附錄 A；附錄沒有的，直接說「不確定，需要查證」。
+4. **只改需要改的地方**。一次做一個功能，只動這個功能需要的檔案，不更動 CAN ID、馬達方向、電流上限。
+5. **寫完就檢查**。執行 `.frc-v3\check.bat`，照「改法」修正，最多三輪。三輪還沒好就停下來說明卡在哪裡，不要關掉檢查或刪掉功能來消除錯誤。
+6. **誠實回報**。用白話列出改了什麼、為什麼，並分開寫「已檢查」和「還沒驗證」。沒執行過的事不能說已通過。
+7. **教學說明**。最後用三點以內解釋：哪裡用 `fork`、哪裡用 `await`、機構由誰占用。
 
 **不可以做**：自動部署（deploy）、改韌體、升級或降級 WPILib 與廠商函式庫。
+
+### 看懂檢查報告
+
+| 標示 | 意思 | AI 要怎麼做 |
+|---|---|---|
+| ❌ 必改 | 不能編譯，或執行時一定出事 | 修到 0 |
+| ⚠️ 請確認 | 很可能有問題，但也可能是刻意的 | 每一項都處理：修正，或告訴隊員為什麼可以保留 |
+| 💡 提醒 | 特定情況才會出事 | 告訴隊員 |
+| ⬜ 沒檢查到 | 缺函式庫、版本不同等原因，**不算通過** | 照「補救」做，不可以為了讓它消失去改程式 |
+| 🔕 已豁免 | 有人寫了 `// v3ok:[規則] 理由` | 回報時列出來 |
+
+豁免寫在出問題的那一行，或上一行單獨的註解：`// v3ok:[搶機構] 這裡刻意取代前一個動作`。理由至少四個字，「必改」的豁免一定要寫規則名稱，而且只能由隊員決定。編譯錯誤和 v2 寫法不能豁免。
+
+結束碼：`0` 完整通過、`1` 有必改、`2` 沒有必改但有東西沒檢查到、`3` 環境或參數問題。寫自動化腳本時，只有 `0` 才算通過。
 
 ---
 
@@ -58,7 +74,7 @@
 
 ### B. 編譯會過，但機器人會出事
 
-依官方 Alpha 7 原始碼與排程器實測整理。檢查器抓得到大部分，但寫的時候就要避開。
+依官方原始碼與排程器實測整理。檢查器抓得到大部分，但寫的時候就要避開。
 
 | 陷阱 | 會發生什麼 | 正確做法 |
 |---|---|---|
@@ -67,13 +83,23 @@
 | `while(true)` 裡只有 `await` 或 `waitUntil` | 條件已成立時完全不讓出，卡死 | 迴圈最後加一行 `coroutine.yield()` |
 | `await` 永不結束的命令（`runRepeatedly`、`idle`） | 後面的程式永遠不執行 | 用 `fork`，或加 `.withTimeout(...)` |
 | `fork(飛輪轉動)` 後 `await(等飛輪到速的命令)` | 兩個都占用飛輪，加速被取消，流程永遠卡住 | 「是否到速」寫成查詢方法，用 `waitUntil(() -> flywheel.isAtSpeed(...), 逾時)` |
-| 只用 `.whenCanceled(停止)` 收尾 | 只有被取消時才執行。自然結束時**馬達繼續轉** | 命令本體最後一行也要停，兩邊都寫 |
+| `awaitAll`、`awaitAny`、`parallel`、`race`、`alongWith` 裡有兩個同機構的命令 | 官方排程器直接丟例外，**機器人程式中斷** | 分成兩行 `await`，或合併成一個命令 |
+| 在迴圈裡 `fork` 同一個機構，中間沒有等待 | 每一圈都把上一圈剛啟動的取消，等於沒做 | 改用 `await`，或在圈內等它完成 |
+| 流程用 `Command.noRequirements`，裡面直接呼叫 `robot.arm.setVoltage(...)` 這類方法 | 沒有占用機構，輸出被預設指令蓋掉，實測 30 圈裡 0 圈有輸出 | `await` 或 `fork` 機構自己的命令；機構方法裡用 `run(...)` |
+| 協程以外的地方用迴圈等條件（`runRepeatedly`、輔助方法、`periodic`） | 整台機器人停住，官方編譯器不會報錯 | 改成協程裡的 `coroutine.waitUntil(...)` |
+| 預設指令沒有占用該機構，或占用了別的機構 | 開機就丟例外 | 用機構自己的 `runRepeatedly(...)` 當預設指令 |
+| 同一個按鍵綁兩個用到同一機構的命令 | 其中一個立刻被取消 | 一個按鍵只綁一個流程 |
+| 兩顆馬達用同一個 CAN ID | 互相干擾，或建立時就出錯 | 跟硬體核對後改號碼 |
+| 只用 `.whenCanceled(停止)` 收尾 | 只有被取消時才執行。自然結束或中途 `return` 時**馬達繼續轉** | 命令本體最後一行和每個 `return` 前也要停 |
 | 用 `try/finally` 收尾 | 被取消時 `finally` **不會執行** | 用 `.whenCanceled(...)` |
 | 沒設預設指令，或用內建 `idle()` | `idle()` 只占住機構，**不會停馬達** | 自己寫 `stop()` 當預設指令；重力機構改成維持位置 |
 | `Mechanism` 裡寫 `periodic()` | v3 沒有 `periodic()`，編譯會過但**永遠不會執行** | 搬到 `Robot.robotPeriodic()` 呼叫，或改成命令 |
 | `fork`、`await` 搶不到機構（對方優先權較高） | **整個流程直接被取消**，後面不執行 | 流程中的機構不要讓高優先權命令占用 |
-| `drive(-driver.getLeftY())` | 只讀一次搖桿，之後推了沒反應 | 傳 `() -> -driver.getLeftY()`，參數型別 `DoubleSupplier` |
-| OpMode 停用再啟用／切換模式 | 舊綁定不會消失（按一次觸發兩次、`toggleOnTrue` 關不掉）；手動模式改過的預設指令會殘留到自動模式 | 繼承範本的 `CommandOpMode`，綁定寫 `on(按鍵).onTrue(...)`（`debounce` 等要包在 `on(...)` 裡面），模式專用預設指令寫 `setDefaultCommand(機構, 命令)` |
+| `drive(-driver.getLeftY())`，或先存成變數再傳 | 只讀一次搖桿，之後推了沒反應 | 傳 `() -> -driver.getLeftY()`，參數型別 `DoubleSupplier` |
+| 停用時碰到按鍵 | OpMode 的建構子在「選到模式」時就執行，停用時排程器也在跑。Alpha 7 會照樣排進命令，**一啟用機構就會動** | 繼承範本的 `CommandOpMode`，按鍵包 `on(...)` |
+| 維持位置的機構，停用時被推動或自己掉下來 | 目標還是舊的，**一啟用就衝回去** | 停用時讓目標跟著目前位置（見範本 `Arm.java`） |
+| OpMode 停用再啟用／切換模式 | 舊綁定不會消失（按一次觸發兩次、`toggleOnTrue` 關不掉）；手動模式改過的預設指令會殘留到自動模式 | 繼承範本的 `CommandOpMode`，綁定寫 `on(按鍵).onTrue(...)`，模式專用預設指令寫 `setDefaultCommand(機構, 命令)` |
+| `on(按鍵.debounce(...))`、`on(a.and(b))` 先組合再放進 `on` | Alpha 7 切換過模式再回來，這個按鍵沒有反應 | 條件接在後面：`on(按鍵).debounce(...)`、`on(a).and(on(b))` |
 | 在 OpMode 建構子排程自動流程 | 選到模式就開始跑，那時還沒啟用 | 在 `start()` 排程，在 `end()` 取消 |
 | `ForkResult.awaitCompletion()` | Alpha 7 的缺陷：只等一圈就繼續 | 改用 `coroutine.awaitAll(...)` 或 `await(...)` |
 | `Thread.sleep`、`Timer.delay` | 整台機器人停住 | `coroutine.wait(Seconds.of(秒數))`（獨立背景 `Thread` 除外） |
@@ -113,6 +139,7 @@
 | 舊 | Alpha 7 |
 |---|---|
 | `org.wpilib.math.MathUtil` | `org.wpilib.math.util.MathUtil` |
+| `org.wpilib.hardware.motor.PWMSparkMax` | `org.wpilib.drivers.motor.PWMSparkMax`（PWM 馬達都在 `drivers.motor`） |
 | `org.wpilib.math.Matrix`、`VecBuilder` | `org.wpilib.math.linalg.Matrix`、`org.wpilib.math.linalg.VecBuilder` |
 | `getRightTriggerAxis()`、`getLeftTriggerAxis()` | `getRightTrigger()`、`getLeftTrigger()`（數值 0～1） |
 | `povUp()`、`povDown()`、`povLeft()`、`povRight()` | `dpadUp()`、`dpadDown()`、`dpadLeft()`、`dpadRight()` |
@@ -132,7 +159,7 @@
 
 ## 七、標準範本
 
-以下程式都通過官方編譯器，並用模擬馬達執行過 15 項行為測試（含飛輪卡住、手臂卡住、重複啟用、模式切換還原預設指令）。數值都是示範，要換成自己機器人的。
+以下程式都通過官方編譯器，並用官方排程器搭配模擬馬達執行過 26 項行為測試，Alpha 7、Alpha 8、2027.1-1 Beta 各跑一次。內容包含飛輪與手臂卡住、感測器斷線、停用時碰到按鍵、按著按鍵啟用、停用時手臂被推動、重複啟用、切換模式。**都還沒有在實機上跑過**，數值也都是示範，要換成自己機器人的。
 
 ### 7.1 機構：滾輪（Intake、Feeder、Indexer 都適用）
 ```java
@@ -192,7 +219,8 @@
 ### 8.1 REV（SPARK MAX／Flex）
 已用正式的 REVLib 2027.0.0-alpha-7 編譯通過，未上機。跟 2026 不同的地方：
 - 建構子第一個參數是 `CANPort`，例如 `new SparkMax(CANPort.CAN_S0, 3, MotorType.kBrushless)`。
-- 讀取感測值回傳 `Signal`，要再 `.get(0.0)`（帶預設值避免開機尚未收到訊號時回傳 `null`）：`motor.getEncoder().getVelocity().get(0.0)`。
+- 讀取感測值回傳 `Signal`，剛開機或斷線時沒有數值，先看 `isValid()`。不要直接 `.get(0.0)` 當成位置用：0 可能剛好是合法位置，會誤判成已到位。
+- 轉速控制要設前饋 `config.closedLoop.feedForward.kV(...)`，只靠 `kP` 追不到目標轉速。
 - `ResetMode`、`PersistMode` 移到 `com.revrobotics` 套件。
 - 沒有 `positionConversionFactor`、`velocityConversionFactor` 了，換算要自己寫。
 
@@ -201,7 +229,7 @@
 ```
 
 ### 8.2 CTRE（TalonFX）
-已用正式的 Phoenix 6 `26.70.0-alpha-2` JAR 編譯通過，未上機。
+這一版改了讀取感測器的寫法（斷線時回傳 NaN），**改過之後還沒用 Phoenix 6 的 JAR 編譯過**，第一次使用先執行檢查器確認。
 - CTRE 產生的底盤類別是 v2（`implements Subsystem`），要改成 `implements Mechanism`，並移除 `periodic()`，把裡面的事搬到 `robotPeriodic()`。
 
 ```java
@@ -210,11 +238,25 @@
 
 ---
 
-## 九、升級注意
+## 九、其他版本與升級注意
 
-- 官方已在 2026-12-17 發布 `2027.1-1.0-beta`。CTRE 在官方相容表註明 **Alpha 版已不再支援**，正式賽季前一定要升級。
-- 已確認會變的地方：新增 `.whenExited(...)`（自然結束和取消都會執行）；`Trigger.unbind()` 不再公開，`CommandOpMode` 要跟著改；`awaitCompletion()` 的缺陷已修正。
-- 升級時整包工具要一起換，不能用這一版檢查 Beta 專案。
+檢查器會讀 `build.gradle` 的版本，自動換成對應的官方 API：
+
+| 專案版本 | 檢查器 | 範本 |
+|---|---|---|
+| 2027.0.0-alpha-7 | 內附 | 26 項行為測試通過 |
+| 2027.0.0-alpha-8 | 內附 | 26 項行為測試通過 |
+| 2027.1-1.0-beta、1.1-beta | 內附 | 26 項行為測試通過（廠商馬達要換成對應的 Beta 函式庫，還沒測） |
+| 其他版本 | 用電腦上已安裝的那一版；找不到就明說「沒檢查到」 | 沒測過 |
+
+- 官方已在 2026-12-17 發布 `2027.1-1.0-beta`。CTRE 在官方相容表註明 **Alpha 版已不再支援**，正式賽季前一定要升級。升級由隊員決定，AI 不可以自己改版本。
+- 已實測的差異：
+  - 停用時：Alpha 8 起，占用機構的命令在停用時預設排不進去（`Mechanism.controllableDuringDisabled()`）。Alpha 7 沒有這個保護。
+  - 同一個模式停用再啟用，按一次觸發兩次的問題**到 Beta 仍然存在**，所以 `CommandOpMode` 還是需要。
+  - 組合條件切換模式後失效的問題，只有 Alpha 7 有。
+  - `ForkResult.awaitCompletion()` 的缺陷從 Alpha 8 起已修正。
+  - `.whenExited(...)`（自然結束和取消都會執行）從 Alpha 8 起可用。
+  - `Trigger.unbind()` 在 Beta 不再公開，新的 `CommandOpMode` 已經不用它。
 
 ## 十、怎麼確認 AI 沒有被 v2 汙染
 

@@ -28,6 +28,10 @@ public final class CtreMotor implements Motor {
   private final PositionVoltage positionRequest = new PositionVoltage(0).withSlot(0);
   private final NeutralOut neutralRequest = new NeutralOut();
 
+  /**
+   * @param kP 誤差 × kP＝伏特。轉速控制的誤差以每秒轉數計，位置控制以轉數計
+   * @param kV 轉速前饋：每秒 1 轉需要幾伏特，約等於 12 ÷ 馬達空轉轉速（每秒轉數）
+   */
   public CtreMotor(
       CANBus bus,
       int canId,
@@ -81,11 +85,13 @@ public final class CtreMotor implements Motor {
 
   @Override
   public double getVelocity() {
-    return motor.getVelocity().getValue().in(RotationsPerSecond);
+    var signal = motor.getVelocity();
+    return signal.getStatus().isOK() ? signal.getValue().in(RotationsPerSecond) : Double.NaN;
   }
 
   @Override
   public double getPosition() {
-    return motor.getPosition().getValue().in(Rotations);
+    var signal = motor.getPosition();
+    return signal.getStatus().isOK() ? signal.getValue().in(Rotations) : Double.NaN;
   }
 }

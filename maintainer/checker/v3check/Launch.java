@@ -12,7 +12,7 @@ public final class Launch {
   public static void main(String[] args) throws Exception {
     String v = System.getProperty("java.specification.version");
     if (v.startsWith("1.") || Integer.parseInt(v) < 25) {
-      new PrintStream(System.out, true, "UTF-8").println("需要 JDK 25，目前是 Java " + v + "。WPILib 2027 Alpha 7 內建的在 C:\\Users\\Public\\wpilib\\2027_alpha7\\jdk，請確認已安裝。");
+      new PrintStream(System.out, true, "UTF-8").println("需要 JDK 25，目前是 Java " + v + "，這次沒有檢查。\nWPILib 2027 安裝時就有附：Windows 在 C:\\Users\\Public\\wpilib\\年份\\jdk，Mac／Linux 在 ~/wpilib/年份/jdk。\n請用 .frc-v3 裡的 check.bat 或 check.sh 執行，它們會自動找；裝在別的地方就把 JAVA_HOME 設成那個 jdk 資料夾。");
       System.exit(3);
     }
     Class.forName("v3check.V3Check").getMethod("main", String[].class).invoke(null, (Object) args);

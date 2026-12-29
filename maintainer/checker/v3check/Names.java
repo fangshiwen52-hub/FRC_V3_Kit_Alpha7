@@ -135,21 +135,16 @@ final class Names {
       "runEnd", MEMBERS.get("*#runEnd"),
       "defer", "v3 不需要 defer，在協程裡計算完再 await 命令");
 
-  static Names load(V3Check.Project project) throws IOException {
+  static Names load(Project project) throws IOException {
     var n = new Names();
     var jars = new ArrayList<java.nio.file.Path>();
-    jars.add(project.apiJar);
+    jars.addAll(project.apiJars);
     jars.addAll(project.vendorJars);
     for (var jar : jars) {
       try (var jf = new JarFile(jar.toFile())) {
         jf.stream().map(e -> e.getName()).filter(e -> e.endsWith(".class") && !e.matches(".*\\$\\d.*")).forEach(e -> {
           String fq = e.substring(0, e.length() - 6).replace('/', '.').replace('$', '.');
-          if (fq.startsWith("org.wpilib")
-              || fq.startsWith("com.")
-              || fq.startsWith("org.photonvision")
-              || fq.startsWith("org.littletonrobotics")
-              || fq.startsWith("choreo.")
-              || fq.startsWith("swervelib.")) {
+          if (fq.startsWith("org.wpilib") || !project.apiJars.contains(jar)) {
             if (!fq.contains(".internal.") && !fq.contains(".proto.") && !fq.contains(".jni.") && !fq.contains(".struct.")) {
               n.bySimple.computeIfAbsent(fq.substring(fq.lastIndexOf('.') + 1), k -> new LinkedHashSet<>()).add(fq);
             }
@@ -196,6 +191,11 @@ final class Names {
       return owner.getSimpleName().toString().matches("Command(Gamepad|XboxController)") ? null : hit;
     }
     return hit;
+  }
+
+  /** 函式庫裡有沒有這個套件（或它的子套件）。 */
+  boolean hasPackage(String head) {
+    return bySimple.values().stream().flatMap(Set::stream).anyMatch(f -> f.startsWith(head + "."));
   }
 
   private static String lookupHierarchy(TypeElement type, String name) {

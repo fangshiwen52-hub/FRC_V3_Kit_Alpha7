@@ -36,11 +36,15 @@ public final class ScoreRoutines {
         .named("Shoot");
   }
 
-  /** 按住吸球：手臂放下，到位後滾輪持續轉，放開按鍵滾輪就停，手臂停在放下的位置。 */
+  /** 按住吸球：手臂放下，確定到位後滾輪才持續轉，放開按鍵滾輪就停，手臂停在放下的位置。 */
   public static Command intake(Arm arm, Roller roller) {
     return Command.noRequirements(
             coroutine -> {
               coroutine.await(arm.moveTo(Arm.DOWN));
+              if (!arm.isAtTarget()) {
+                System.err.println("手臂沒有放到位，不啟動滾輪");
+                return;
+              }
               coroutine.fork(roller.spin(INTAKE_VOLTS));
               coroutine.park(); // 一直停在這裡，直到被取消；後面不能再寫程式
             })

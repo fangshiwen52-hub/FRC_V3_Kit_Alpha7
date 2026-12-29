@@ -1,5 +1,7 @@
 """由 spec.src.md、ai_rules.src.md、範本和官方 API JAR 產生規範書並同步 AI 規則檔。
-用法：python3 make_spec.py <輸出檔...>（環境變數 REV_JAR 可指定 REVLib）
+用法：python3 make_spec.py <完整版輸出檔> <精簡版輸出檔>（環境變數 REV_JAR 可指定 REVLib）
+
+完整版含全部範本程式，給只能上傳一個檔案的網頁 AI；精簡版的範本改成檔案路徑，給能讀專案檔案的 AI，省下重複內容。
 """
 import os
 import pathlib
@@ -83,13 +85,16 @@ if rev_jar:
     parts.append(("REVLib：RelativeEncoder、Signal", api("RelativeEncoder", lib=rev_jar) + "\n" + api("Signal", keep={"get", "isValid"}, lib=rev_jar)))
 else:
     extra_rev = cached_rev_section()
+    print("注意：找不到 REVLib 2027.0.0-alpha-7，附錄的 REVLib 段落" + ("沿用上一版的內容，沒有重新產生" if extra_rev else "是空的") + "。用環境變數 REV_JAR 指定 JAR 可重新產生。")
 
 s = (H / "spec.src.md").read_text(encoding="utf-8")
 api_text = "\n".join(f"### {t}\n```java\n{b}\n```\n" for t, b in parts) + extra_rev
 s = s.replace("{{api}}", api_text + "\n單位：`import static org.wpilib.units.Units.Seconds;` 之後寫 `Seconds.of(1.5)`，取數值寫 `.in(Seconds)`。其他單位同理：`Volts`、`Rotations`、`RotationsPerSecond`、`Degrees`、`Meters`。\n")
-s = re.sub(r"\{\{(.+?)\}\}", lambda m: (T / m.group(1)).read_text(encoding="utf-8").strip(), s)
+full = re.sub(r"\{\{(.+?)\}\}", lambda m: (T / m.group(1)).read_text(encoding="utf-8").strip(), s)
+slim = re.sub(r"```java\n\{\{(.+?)\}\}\n```", lambda m: f"完整程式：`.frc-v3/templates/first/robot/{m.group(1)}`（要用到時再讀）", s)
+assert "{{" not in slim
 
 sync_ai_rules()
-for out in sys.argv[1:]:
-    pathlib.Path(out).write_text(s, encoding="utf-8")
-print(len(s.splitlines()), "行", len(s), "字元（已同步 5 份 AI 規則檔）")
+for out, text in zip(sys.argv[1:], (full, slim)):
+    pathlib.Path(out).write_text(text, encoding="utf-8")
+print(f"完整版 {len(full)} 字元、精簡版 {len(slim)} 字元（已同步 5 份 AI 規則檔）")

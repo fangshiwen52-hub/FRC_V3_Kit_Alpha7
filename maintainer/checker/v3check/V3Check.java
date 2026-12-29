@@ -13,18 +13,19 @@ import java.util.stream.*;
 import javax.lang.model.element.*;
 import javax.lang.model.type.*;
 import javax.tools.*;
-import org.wpilib.javacplugin.WPILibJavacPlugin;
 
 /**
- * FRC Commands v3 靜態檢查器主引擎（WPILib 2027.0.0-alpha-7）。
+ * FRC Commands v3 靜態檢查器主引擎。
  *
  * <p>檔案用途：
  * <ol>
  *   <li>讀取專案的 {@code build.gradle}（或 {@code .kts}）與 {@code vendordeps/*.json}，自動載入廠商 JAR。
- *   <li>透過 JDK 25 {@link JavaCompiler} 掛載官方 {@link WPILibJavacPlugin} 進行真實編譯與型別分析。
+ *   <li>透過 JDK 25 {@link JavaCompiler} 掛載官方 {@code WPILibJavacPlugin} 進行真實編譯與型別分析。
  *   <li>把英文編譯錯誤與改名問題翻譯成繁體中文的「問題＋改法」建議。
  *   <li>以語法樹（AST）檢查編譯會過但實機會出事的 v3 陷阱（迴圈讓出、await 永不結束、搶機構、收尾、OpMode 綁定等）。
  * </ol>
+ *
+ * <p>結束碼：0＝完整檢查且沒有必改；1＝有必改；2＝沒有必改，但有東西沒檢查到；3＝環境或參數問題。
  *
  * <p>打包方式：在工具包根目錄執行 {@code python maintainer/build.py --all}。
  */
@@ -64,6 +65,22 @@ public final class V3Check {
 
   static final PrintStream OUT = new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
 
+  static final String USAGE =
+      """
+      用法：check [選項]                    檢查整個專案
+            check api 類別名稱 [關鍵字]     查詢真正有的方法與欄位
+            check install 專案資料夾        把工具包裝進（或更新到）機器人專案
+
+      選項：
+        --root 資料夾      專案根目錄（預設自動往上找 build.gradle）
+        --only 檔名        只列出檔名包含這段文字的檔案，可重複（移植舊專案時用）
+        --lib JAR或資料夾  額外的函式庫
+        --wpilib 版本      指定 WPILib 版本（預設讀 build.gradle）
+        --many 資料夾      底下每個子資料夾各當一個專案檢查（維護測試用）
+
+      結束碼：0 完整通過；1 有必改；2 沒有必改但有東西沒檢查到；3 環境或參數問題
+      """;
+
   public static void main(String[] args) throws Exception {
     if (Runtime.version().feature() < 25 || ToolProvider.getSystemJavaCompiler() == null) {
       OUT.println("需要 JDK 25（要含編譯器）。目前是 Java " + Runtime.version()
@@ -71,46 +88,96 @@ public final class V3Check {
       System.exit(3);
     }
     Path root = null;
+    Path many = null;
+    String wpilib = null;
     List<Path> libs = new ArrayList<>();
     List<String> rest = new ArrayList<>();
+    List<String> only = new ArrayList<>();
     for (int i = 0; i < args.length; i++) {
-      switch (args[i]) {
-        case "-h", "--help" -> {
-          OUT.println("用法：check [--root 專案目錄] [--lib 額外JAR或目錄] [api 類別名稱 [方法關鍵字]]");
-          System.exit(0);
-        }
-        case "--root" -> {
-          if (i + 1 >= args.length) {
-            OUT.println("--root 後面缺少專案目錄路徑");
-            System.exit(2);
-          }
-          root = Path.of(args[++i]);
-        }
-        case "--lib" -> {
-          if (i + 1 >= args.length) {
-            OUT.println("--lib 後面缺少 JAR 或目錄路徑");
-            System.exit(2);
-          }
-          libs.add(Path.of(args[++i]));
-        }
-        default -> rest.add(args[i]);
+      String a = args[i];
+      if (a.equals("-h") || a.equals("--help")) {
+        OUT.print(USAGE);
+        System.exit(0);
       }
+      if (!a.startsWith("--")) {
+        rest.add(a);
+        continue;
+      }
+      if (!Set.of("--root", "--only", "--lib", "--wpilib", "--many").contains(a) || i + 1 >= args.length) {
+        OUT.println(i + 1 >= args.length ? a + " 後面少了內容" : "沒有 " + a + " 這個選項");
+        OUT.print(USAGE);
+        System.exit(3);
+      }
+      String v = args[++i];
+      switch (a) {
+        case "--root" -> root = Path.of(v);
+        case "--only" -> only.add(v.replace('\\', '/'));
+        case "--lib" -> libs.add(Path.of(v));
+        case "--wpilib" -> wpilib = v;
+        default -> many = Path.of(v);
+      }
+    }
+    if (!rest.isEmpty() && !Set.of("api", "install").contains(rest.get(0))) {
+      OUT.println("看不懂：" + String.join(" ", rest));
+      OUT.print(USAGE);
+      System.exit(3);
     }
     Path home =
         Path.of(V3Check.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getParent();
+    if (!rest.isEmpty() && rest.get(0).equals("install")) {
+      System.exit(Install.run(home, rest.subList(1, rest.size())));
+    }
+    if (many != null) {
+      List<Path> dirs;
+      try (var s = Files.list(many)) {
+        dirs = s.filter(Files::isDirectory).sorted().toList();
+      }
+      for (Path d : dirs) {
+        OUT.println("=== " + d.getFileName());
+        int code = safely(d.toAbsolutePath().normalize(), home, libs, wpilib, only);
+        OUT.println("=== 結束碼 " + code);
+      }
+      System.exit(0);
+    }
     if (root == null) {
       root = findRoot(Path.of("").toAbsolutePath(), home);
     }
-    Project project = new Project(root.toAbsolutePath().normalize(), home, libs);
-    if (!rest.isEmpty() && rest.get(0).equals("api")) {
-      System.exit(new ApiLookup(project).run(rest.subList(1, rest.size())));
+    if (!Files.isDirectory(root)) {
+      OUT.println("找不到資料夾 " + root);
+      System.exit(3);
     }
-    System.exit(new V3Check(project).run());
+    if (!rest.isEmpty()) {
+      System.exit(new ApiLookup(new Project(root.toAbsolutePath().normalize(), home, libs, wpilib)).run(rest.subList(1, rest.size())));
+    }
+    System.exit(safely(root.toAbsolutePath().normalize(), home, libs, wpilib, only));
+  }
+
+  /** 檢查器自己出錯時也要講清楚，不能讓人以為通過。 */
+  static int safely(Path root, Path home, List<Path> libs, String wpilib, List<String> only) {
+    try {
+      var c = new V3Check(new Project(root, home, libs, wpilib));
+      c.only.addAll(only);
+      return c.run();
+    } catch (Exception | StackOverflowError | AssertionError e) {
+      OUT.println("檢查器自己出錯，這次沒有檢查完，不能當作通過：" + e);
+      for (var t : Arrays.stream(e.getStackTrace()).limit(6).toList()) {
+        OUT.println("    " + t);
+      }
+      return 3;
+    }
+  }
+
+  static String kitVersion(Path home) {
+    try {
+      return Files.readString(home.resolve("VERSION")).strip();
+    } catch (IOException e) {
+      return "版本不明";
+    }
   }
 
   static Path findRoot(Path cwd, Path home) {
     for (Path p = cwd; p != null; p = p.getParent()) {
-      if (Files.exists(p.resolve("build.gradle")) || Files.isDirectory(p.resolve("src/main/java"))) {
+      if (Files.exists(p.resolve("build.gradle")) || Files.exists(p.resolve("build.gradle.kts")) || Files.isDirectory(p.resolve("src/main/java"))) {
         return p;
       }
     }
@@ -119,262 +186,26 @@ public final class V3Check {
         : cwd;
   }
 
-  // ------------------------------------------------------------------ 專案與函式庫
-
-  static final class Project {
-    final Path root;
-    final Path home;
-    final Path apiJar;
-    final Set<Path> vendorJars = new LinkedHashSet<>();
-    final Set<Path> transitiveJars = new LinkedHashSet<>();
-    final List<String> vendorNotes = new ArrayList<>();
-    final Set<String> vendordepNames = new LinkedHashSet<>();
-    final List<Finding> configFindings = new ArrayList<>();
-
-    Project(Path root, Path home, List<Path> extraLibs) throws IOException {
-      this.root = root;
-      this.home = home;
-      Path jar = home.resolve("lib/wpilib-2027.0.0-alpha-7-api.jar");
-      this.apiJar = jar;
-      if (!Files.exists(jar)) {
-        OUT.println("找不到 " + jar + "，請重新解壓縮工具包。");
-        System.exit(3);
-      }
-      for (Path lib : extraLibs) {
-        addJars(lib);
-      }
-      addJars(home.resolve("lib/vendor"));
-      loadVendordeps();
-      checkGradle();
-    }
-
-    void addJars(Path dir) throws IOException {
-      if (Files.isRegularFile(dir)) {
-        vendorJars.add(dir.toAbsolutePath().normalize());
-      } else if (Files.isDirectory(dir)) {
-        try (var s = Files.walk(dir)) {
-          s.filter(p -> p.toString().endsWith(".jar"))
-              .filter(p -> !p.toString().matches(".*-(sources|javadoc)\\.jar"))
-              .map(p -> p.toAbsolutePath().normalize())
-              .sorted()
-              .forEach(vendorJars::add);
-        }
-      }
-    }
-
-    List<Path> mavenRoots() {
-      String user = System.getProperty("user.home");
-      String pub = System.getenv().getOrDefault("PUBLIC", "C:\\Users\\Public");
-      return List.of(
-          Path.of(pub, "wpilib", "2027_alpha7", "maven"),
-          Path.of(user, "wpilib", "2027_alpha7", "maven"));
-    }
-
-    void loadVendordeps() throws IOException {
-      Path dir = root.resolve("vendordeps");
-      if (!Files.isDirectory(dir)) {
-        return;
-      }
-      String gradleHome = System.getenv("GRADLE_USER_HOME");
-      Path cache =
-          (gradleHome != null ? Path.of(gradleHome) : Path.of(System.getProperty("user.home"), ".gradle"))
-              .resolve("caches/modules-2/files-2.1");
-      List<Path> files;
-      try (var s = Files.list(dir)) {
-        files = s.filter(p -> p.toString().endsWith(".json")).sorted().toList();
-      }
-      for (Path f : files) {
-        String text = Files.readString(f);
-        String name = find(text, "\"name\"\\s*:\\s*\"([^\"]+)\"", f.getFileName().toString());
-        vendordepNames.add(name);
-        boolean yearOk = false;
-        String yearRaw = "未標示";
-        Matcher ym = Pattern.compile("\"(?:wpilibYears?|frcYear)\"\\s*:\\s*(\\[[^\\]]*\\]|\"[^\"]*\")").matcher(text);
-        if (ym.find()) {
-          yearRaw = ym.group(1).replaceAll("[\\[\\]\"\\s]", "");
-          yearOk = Pattern.compile("\"2027_alpha7\"").matcher(ym.group(1)).find();
-        }
-        if (!yearOk) {
-          configFindings.add(
-              new Finding(Level.MUST, "版本", f, 1,
-                  name + " 是給 WPILib「" + yearRaw + "」用的，跟 Alpha 7 不相容",
-                  "在 VS Code 的 WPILib Vendor Dependencies 重新安裝 Alpha 7 版（REVLib 2027.0.0-alpha-7、Phoenix 6 26.70.0-alpha-2）"));
-        }
-        if (find(text, "\"uuid\"\\s*:\\s*\"([^\"]+)\"", "").equals("111e20f7-815e-48f8-9dd6-e675ce75b266")) {
-          configFindings.add(
-              new Finding(Level.MUST, "V2", f, 1, "專案裝了 Commands v2 函式庫。官方規定不能跟 v3 同時安裝，而且 AI 誤用 v2 時會照樣編譯通過",
-                  "確定沒有程式使用 org.wpilib.command2 後，移除這個 vendordep，只留 CommandsV3.json"));
-        }
-        int at = text.indexOf("\"javaDependencies\"");
-        if (at < 0) {
-          continue;
-        }
-        int start = text.indexOf('[', at);
-        int end = start >= 0 ? text.indexOf(']', start) : -1;
-        if (start < 0 || end < 0) {
-          continue;
-        }
-        String block = text.substring(start + 1, end);
-        Matcher obj = Pattern.compile("\\{([^}]*)\\}").matcher(block);
-        var versions = new LinkedHashSet<String>();
-        var missingVersions = new LinkedHashSet<String>();
-        boolean needsJackson = name.toLowerCase().contains("pathplanner");
-        while (obj.find()) {
-          String item = obj.group(1);
-          String g = find(item, "\"groupId\"\\s*:\\s*\"([^\"]+)\"", "");
-          String a = find(item, "\"artifactId\"\\s*:\\s*\"([^\"]+)\"", "");
-          String v = find(item, "\"version\"\\s*:\\s*\"([^\"]+)\"", "");
-          if (g.isEmpty() || a.isEmpty() || v.isEmpty() || v.equals("wpilib")) {
-            continue; // Commands v2/v3 已含在官方 API 裡
-          }
-          if (g.startsWith("com.pathplanner")) {
-            needsJackson = true;
-          }
-          Path jar = findJar(cache, g, a, v);
-          if (jar != null) {
-            vendorJars.add(jar.toAbsolutePath().normalize());
-            versions.add(v);
-          } else {
-            missingVersions.add(v);
-          }
-        }
-        if (needsJackson) {
-          addCachedJackson(cache);
-        }
-        for (String v : versions) {
-          if (!missingVersions.contains(v)) {
-            vendorNotes.add(name + " " + v);
-          }
-        }
-        for (String v : missingVersions) {
-          vendorNotes.add(name + " " + v + "（電腦上找不到 JAR，請先執行一次 gradlew build 下載）");
-        }
-      }
-    }
-
-    void addCachedJackson(Path cache) throws IOException {
-      Path jacksonGroup = cache.resolve("com.fasterxml.jackson.core");
-      if (!Files.isDirectory(jacksonGroup)) {
-        return;
-      }
-      for (String artifact : List.of("jackson-core", "jackson-databind", "jackson-annotations")) {
-        Path artDir = jacksonGroup.resolve(artifact);
-        if (!Files.isDirectory(artDir)) {
-          continue;
-        }
-        try (var s = Files.walk(artDir, 3)) {
-          s.filter(p -> p.getFileName().toString().startsWith(artifact + "-") && p.toString().endsWith(".jar"))
-              .filter(p -> !p.toString().matches(".*-(sources|javadoc)\\.jar"))
-              .sorted(Comparator.reverseOrder())
-              .findFirst()
-              .map(p -> p.toAbsolutePath().normalize())
-              .ifPresent(transitiveJars::add);
-        }
-      }
-    }
-
-    Path findJar(Path cache, String g, String a, String v) throws IOException {
-      String jar = a + "-" + v + ".jar";
-      Path dir = cache.resolve(g).resolve(a).resolve(v);
-      if (Files.isDirectory(dir)) {
-        try (var s = Files.walk(dir, 2)) {
-          Optional<Path> hit = s.filter(p -> p.getFileName().toString().equals(jar)).findFirst();
-          if (hit.isPresent()) {
-            return hit.get();
-          }
-        }
-      }
-      for (Path r : mavenRoots()) {
-        Path p = r.resolve(g.replace('.', '/')).resolve(a).resolve(v).resolve(jar);
-        if (Files.exists(p)) {
-          return p;
-        }
-      }
-      return null;
-    }
-
-    void checkGradle() throws IOException {
-      Path f = root.resolve("build.gradle");
-      if (!Files.exists(f)) {
-        f = root.resolve("build.gradle.kts");
-      }
-      if (!Files.exists(f)) {
-        return;
-      }
-      List<String> lines = Files.readAllLines(f);
-      boolean inBlockComment = false;
-      for (int i = 0; i < lines.size(); i++) {
-        String raw = lines.get(i).strip();
-        if (inBlockComment) {
-          if (raw.contains("*/")) {
-            inBlockComment = false;
-          }
-          continue;
-        }
-        if (raw.startsWith("/*")) {
-          if (!raw.contains("*/")) {
-            inBlockComment = true;
-          }
-          continue;
-        }
-        if (raw.startsWith("//")) {
-          continue;
-        }
-        String code = raw.replaceAll("//.*", "");
-        Matcher m =
-            Pattern.compile("GradleRIO[\"']\\)?\\s*version\\s*\\(?[\"']([^\"']+)").matcher(code);
-        if (m.find() && !m.group(1).equals("2027.0.0-alpha-7")) {
-          configFindings.add(
-              new Finding(Level.MUST, "版本", f, i + 1,
-                  "GradleRIO 是 " + m.group(1) + "，這份工具只適用 2027.0.0-alpha-7",
-                  "要升級請先換用對應版本的工具包；不是刻意升級就改回 2027.0.0-alpha-7"));
-        }
-      }
-      if (!vendordepNames.isEmpty()
-          && vendordepNames.stream().noneMatch(n -> n.toLowerCase().contains("commands") && n.contains("3"))) {
-        configFindings.add(
-            new Finding(Level.ASK, "版本", root.resolve("vendordeps"), 1, "vendordeps 裡沒看到 Commands v3",
-                "在 VS Code 的 WPILib Vendor Dependencies 安裝 Commands v3"));
-      }
-    }
-
-    static String find(String text, String regex, String fallback) {
-      Matcher m = Pattern.compile(regex).matcher(text);
-      return m.find() ? m.group(1) : fallback;
-    }
-
-    String classpath() {
-      return Stream.of(Stream.of(apiJar), vendorJars.stream(), transitiveJars.stream())
-          .flatMap(s -> s)
-          .map(Path::toString)
-          .collect(Collectors.joining(File.pathSeparator));
-    }
-
-    List<Path> sources() throws IOException {
-      Path src = root.resolve("src/main/java");
-      Path base = Files.isDirectory(src) ? src : root;
-      try (var s = Files.walk(base)) {
-        return s.filter(p -> p.toString().endsWith(".java"))
-            .filter(p -> {
-              String rel = base.relativize(p).toString().replace('\\', '/');
-              return Files.isDirectory(src)
-                  || !(rel.startsWith(".") || rel.contains("/.") || rel.startsWith("build/") || rel.contains("src/test/"));
-            })
-            .sorted()
-            .toList();
-      }
-    }
-  }
-
   // ------------------------------------------------------------------ 主流程
 
   final Project project;
   final List<Finding> findings = new ArrayList<>();
   final Map<CompilationUnitTree, String> text = new HashMap<>();
+  /** 找不到的廠商函式庫。 */
   final Set<String> thirdPartyMissing = new TreeSet<>();
+  /** 在匯入那一行已經回報過的名稱。 */
   final Set<String> missingSimpleNames = new HashSet<>();
-  final Set<Path> filesWithMissing = new HashSet<>();
-  int skippedErrors = 0;
+  /** 來自找不到的廠商函式庫的名稱。 */
+  final Set<String> vendorSimpleNames = new HashSet<>();
+  /** 用萬用字元匯入了找不到的廠商套件，名稱來源無法判斷的檔案。 */
+  final Set<Path> wildcardFiles = new HashSet<>();
+  /** 因為缺函式庫而無法判斷的地方：「檔案:行」→ 說明。 */
+  final Map<String, String> skipped = new LinkedHashMap<>();
+  /** 用 v3ok 豁免的項目。 */
+  final List<String> waived = new ArrayList<>();
+  final List<String> only = new ArrayList<>();
+  final Set<String> tainted = new HashSet<>();
+  final Set<String> untainted = new HashSet<>();
   JavacTask task;
   Trees trees;
   Names names;
@@ -384,10 +215,16 @@ public final class V3Check {
     this.project = project;
   }
 
+  Throwable crash;
+
   int run() throws Exception {
     List<Path> sources = project.sources();
     if (sources.isEmpty()) {
       OUT.println("在 " + project.root + " 找不到 Java 檔。請在含 build.gradle 的專案資料夾執行。");
+      return 3;
+    }
+    if (!only.isEmpty() && sources.stream().noneMatch(this::shownFile)) {
+      OUT.println("--only 沒有對到任何檔案：" + String.join("、", only));
       return 3;
     }
     names = Names.load(project);
@@ -400,10 +237,15 @@ public final class V3Check {
           (JavacTask)
               compiler.getTask(
                   Writer.nullWriter(), fm, diagnostics,
-                  List.of("-proc:none", "-parameters", "-Xlint:none", "-Xmaxerrs", "5000", "-classpath", project.classpath()),
+                  options(),
                   null, fm.getJavaFileObjectsFromPaths(sources));
       task.setLocale(Locale.ENGLISH);
-      new WPILibJavacPlugin().init(task);
+      Plugin plugin = officialPlugin();
+      if (plugin == null) {
+        project.gaps.put("找不到官方編譯外掛，while 迴圈讓出、命令沒使用等官方檢查沒有執行", "執行 gradlew build 由官方工具檢查");
+      } else {
+        plugin.init(task);
+      }
       trees = Trees.instance(task);
       for (var u : task.parse()) {
         units.add(u);
@@ -411,7 +253,14 @@ public final class V3Check {
       }
       boolean syntaxOk = diagnostics.getDiagnostics().stream().noneMatch(d -> d.getKind() == Diagnostic.Kind.ERROR);
       if (syntaxOk) {
-        task.analyze();
+        try {
+          task.analyze();
+        } catch (RuntimeException | AssertionError e) { // 官方外掛遇到壞掉的程式碼有時會自己當掉
+          crash = e;
+          project.gaps.put("編譯器或官方外掛處理這份程式時自己當掉（" + e.getClass().getSimpleName() + "），檢查沒有做完", "先修好已列出的問題再執行一次；沒有列出問題時，執行 gradlew compileJava 看錯誤");
+        }
+      } else {
+        project.gaps.put("有語法錯誤，這次只找得到語法問題，名稱、型別和 v3 架構都還沒檢查", "修好語法後再執行一次");
       }
 
       var compileErrors =
@@ -419,15 +268,57 @@ public final class V3Check {
       findV2Imports();
       collectMissing(compileErrors);
       for (var d : compileErrors) {
+        repeated = false;
         explain(d);
+        if (!repeated) {
+          fallback(d); // 編譯器有報錯，就一定要讓人看到
+        }
       }
       if (syntaxOk) {
-        new Rules().check();
-      } else {
-        OUT.println("有語法錯誤，這次只列出語法問題。修好後再執行一次，才會檢查名稱和 v3 架構。\n");
+        try {
+          new Rules(this).check();
+        } catch (RuntimeException | AssertionError e) {
+          if (compileErrors.isEmpty()) {
+            throw e;
+          }
+          project.gaps.put("程式還有編譯錯誤，架構檢查中途停下來了，沒有做完", "修好編譯錯誤後再執行一次");
+        }
+      }
+      if (crash != null && compileErrors.isEmpty()) {
+        throw new IllegalStateException(crash);
       }
       return report(sources.size());
     }
+  }
+
+  /** 這個編譯錯誤有交代了：回報成問題、記到「沒檢查到」，或根源已經在別行回報過。 */
+  boolean repeated;
+
+  List<String> options() {
+    var o = new ArrayList<>(List.of("-proc:none", "-parameters", "-Xlint:none", "-Xmaxerrs", "5000", "-XDshould-stop.ifError=FLOW", "-implicit:none", "-classpath", project.classpath()));
+    if (project.generated() != null) {
+      o.addAll(List.of("-sourcepath", project.generated().toString()));
+    }
+    return o;
+  }
+
+  /** 從所用版本的官方 JAR 載入編譯外掛，這樣規則會跟著 WPILib 版本走。 */
+  Plugin officialPlugin() throws Exception {
+    var urls = new ArrayList<java.net.URL>();
+    for (Path p : project.apiJars) {
+      urls.add(p.toUri().toURL());
+    }
+    try {
+      var loader = new java.net.URLClassLoader(urls.toArray(java.net.URL[]::new), V3Check.class.getClassLoader());
+      return (Plugin) loader.loadClass("org.wpilib.javacplugin.WPILibJavacPlugin").getDeclaredConstructor().newInstance();
+    } catch (ReflectiveOperationException | LinkageError e) {
+      return null;
+    }
+  }
+
+  void fallback(Diagnostic<? extends JavaFileObject> d) {
+    push(Level.MUST, "編譯", d.getSource() == null ? project.root : pathOf(d.getSource()), d.getLineNumber(),
+        "編譯錯誤：" + d.getMessage(Locale.ENGLISH).lines().map(String::strip).collect(Collectors.joining("；")), "依錯誤訊息修正這一行，不要重寫整個檔案");
   }
 
   static Path pathOf(JavaFileObject f) {
@@ -438,23 +329,44 @@ public final class V3Check {
   void add(Level level, String rule, CompilationUnitTree cu, Tree at, String problem, String fix) {
     long pos = trees.getSourcePositions().getStartPosition(cu, at);
     long line = pos < 0 ? 1 : cu.getLineMap().getLineNumber(pos);
-    if (level != Level.MUST) {
-      String[] lines = text.get(cu).split("\n", -1);
-      int idx = (int) line - 1;
-      if (idx >= 0 && idx < lines.length && lines[idx].contains("v3ok:")) {
+    Path file = pathOf(cu.getSourceFile());
+    if (findings.stream().anyMatch(f -> f.rule.equals(rule) && f.line == line && f.file.equals(file))) {
+      return;
+    }
+    String[] lines = text.get(cu).split("\n", -1);
+    int idx = (int) line - 1;
+    String here = idx >= 0 && idx < lines.length ? lines[idx] : "";
+    String prev = idx >= 1 && idx - 1 < lines.length && lines[idx - 1].strip().startsWith("//") ? lines[idx - 1] : "";
+    Matcher w = Pattern.compile("//.*?v3ok:\\s*(?:\\[([^\\]]*)\\])?\\s*(.*)").matcher(here.contains("v3ok:") ? here : prev);
+    if (w.find()) {
+      String name = w.group(1) == null ? "" : w.group(1).strip(), why = w.group(2).strip();
+      boolean ruleOk = name.isEmpty() ? level != Level.MUST : Arrays.asList(name.split("[、,，]\\s*")).contains(rule);
+      if (ruleOk && why.length() >= 4 && !UNWAIVABLE.contains(rule)) {
+        String item = "[" + rule + "] " + shown(file) + ":" + line + "　理由：" + why;
+        if (!waived.contains(item)) {
+          waived.add(item);
+        }
         return;
       }
-      if (idx - 1 >= 0 && idx - 1 < lines.length) {
-        String prev = lines[idx - 1].strip();
-        if (prev.startsWith("//") && prev.contains("v3ok:")) {
-          return;
-        }
+      if (level == Level.MUST && !UNWAIVABLE.contains(rule)) {
+        fix += "（這一行的豁免無效：必改要寫成 // v3ok:[" + rule + "] 至少四個字的理由，而且要由人決定）";
+      } else if (ruleOk) {
+        fix += "（這一行的豁免無效：理由太短）";
       }
     }
-    Path file = pathOf(cu.getSourceFile());
-    if (findings.stream().noneMatch(f -> f.rule.equals(rule) && f.line == line && f.file.equals(file))) {
-      findings.add(new Finding(level, rule, file, line, problem, fix));
-    }
+    findings.add(new Finding(level, rule, file, line, problem, fix));
+  }
+
+  /** 這幾類一定會編譯失敗或讓官方檢查失效，不能豁免。 */
+  static final Set<String> UNWAIVABLE = Set.of("V2", "官方檢查", "套件", "版本");
+
+  boolean shownFile(Path f) {
+    String n = f.toString().replace('\\', '/');
+    return only.isEmpty() || only.stream().anyMatch(n::contains);
+  }
+
+  String shown(Path f) {
+    return (f.startsWith(project.root) ? project.root.relativize(f) : f).toString().replace('\\', '/');
   }
 
   // ------------------------------------------------------------------ V2 匯入
@@ -467,7 +379,9 @@ public final class V3Check {
           continue;
         }
         String simple = q.substring(q.lastIndexOf('.') + 1);
-        missingSimpleNames.add(simple);
+        if (!simple.equals("*")) {
+          missingSimpleNames.add(simple);
+        }
         boolean command = q.contains(".command2") || q.contains("wpilibj2.command");
         String advice = names.v2Class(simple);
         if (advice == null || (!command && !names.locations(simple).isEmpty())) {
@@ -475,12 +389,40 @@ public final class V3Check {
           advice =
               !where.isEmpty()
                   ? "2027 的正確匯入：import " + String.join("; 或 import ", where) + ";"
-                  : advice != null ? advice : "2027 沒有同名類別，用 check api " + simple + " 查相近名稱";
+                  : advice != null ? advice
+                      : simple.equals("*") ? "移除這行，改成一個一個匯入 v3 的類別（org.wpilib.command3.*、org.wpilib.*）"
+                          : "2027 沒有同名類別，用 check api " + simple + " 查相近名稱";
         }
         add(Level.MUST, "V2", cu, imp,
             (command ? "使用 Commands v2：" : "使用 2026 以前的舊套件：") + q, advice);
       }
+      // 不寫 import，直接寫完整名稱也算
+      new TreePathScanner<Void, Void>() {
+        @Override
+        public Void visitImport(ImportTree n, Void p) {
+          return null;
+        }
+
+        @Override
+        public Void visitMemberSelect(MemberSelectTree n, Void p) {
+          String q = n.toString();
+          if (!q.startsWith("edu.wpi.first.") && !q.startsWith("org.wpilib.command2.")) {
+            return super.visitMemberSelect(n, p);
+          }
+          String simple = Arrays.stream(q.split("\\.")).filter(x -> !x.isEmpty() && Character.isUpperCase(x.charAt(0))).findFirst().orElse(n.getIdentifier().toString());
+          boolean command = q.contains(".command2.") || q.contains("wpilibj2.command");
+          String advice = names.v2Class(simple);
+          var where = names.locations(simple).stream().filter(x -> !x.contains(".command2.")).toList();
+          add(Level.MUST, "V2", cu, n, (command ? "使用 Commands v2：" : "使用 2026 以前的舊套件：") + q,
+              advice != null ? advice : where.isEmpty() ? "2027 沒有同名類別，用 check api " + simple + " 查相近名稱" : "2027 的正確位置：" + String.join(" 或 ", where));
+          return null;
+        }
+      }.scan(new TreePath(cu), null);
     }
+  }
+
+  boolean reported(String rule, Path file, long line) {
+    return findings.stream().anyMatch(f -> f.rule.equals(rule) && f.line == line && f.file.equals(file));
   }
 
   // ------------------------------------------------------------------ 編譯錯誤
@@ -510,27 +452,271 @@ public final class V3Check {
           continue;
         }
         for (String p : missingPackages) {
-          boolean ownRoot = own.stream().anyMatch(o -> !o.isEmpty() && p.split("\\.")[0].equals(o.split("\\.")[0]));
-          if (q.startsWith(p + ".") && !ownRoot) {
+          boolean ownRoot = !(project.gradleFile != null && declared(p)) && own.stream().anyMatch(o -> !o.isEmpty() && p.split("\\.")[0].equals(o.split("\\.")[0]) && !KNOWN.keySet().stream().anyMatch(p::startsWith));
+          boolean wildcard = q.equals(p + ".*");
+          if ((q.startsWith(p + ".") || wildcard) && !ownRoot && !vendorInstalled(p) && !misspelled(p, q)) {
+            if (notDeclared(p)) {
+              continue; // 專案根本沒裝，這是真的錯，不是沒檢查到
+            }
             thirdPartyMissing.add(vendorName(p));
-            filesWithMissing.add(pathOf(cu.getSourceFile()));
-            String[] parts = q.substring(p.length() + 1).split("\\.");
-            missingSimpleNames.addAll(List.of(parts));
+            if (q.endsWith(".*")) {
+              wildcardFiles.add(pathOf(cu.getSourceFile()));
+            }
+            for (String x : q.substring(p.length() + 1).split("\\.")) {
+              missingSimpleNames.add(x);
+              vendorSimpleNames.add(x);
+            }
           }
         }
       }
     }
   }
 
-  static String vendorName(String pkg) {
-    if (pkg.startsWith("com.ctre")) {
-      return "CTRE Phoenix 6";
+  /** 同名類別（或同名子套件）其實在 WPILib、Java 或自己的專案裡：是套件打錯，不是缺函式庫。 */
+  boolean misspelled(String pkg, String imported) {
+    if (project.gradleFile != null && declared(pkg)) {
+      return false;
     }
-    if (pkg.startsWith("com.revrobotics")) {
-      return "REVLib";
+    if (pkg.matches("(frc|first)(\\..*)?")) {
+      return true; // 這是機器人專案自己的套件，不是函式庫
+    }
+    if (KNOWN.keySet().stream().anyMatch(k -> pkg.equals(k) || pkg.startsWith(k + "."))) {
+      return false;
+    }
+    for (String x : imported.split("\\.")) {
+      if (!x.isEmpty() && Character.isUpperCase(x.charAt(0)) && (!names.locations(x).isEmpty() || ownClass(x) != null || javaClass(x) != null)) {
+        return true;
+      }
+    }
+    String[] seg = pkg.split("\\.");
+    for (int i = 1; i < Math.min(3, seg.length); i++) {
+      String tail = "." + String.join(".", Arrays.copyOfRange(seg, i, seg.length));
+      if (names.hasPackage("org.wpilib" + tail) || units.stream().anyMatch(u -> u.getPackageName() != null && u.getPackageName().toString().endsWith(tail))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  String ownClass(String simple) {
+    for (var u : units) {
+      for (var t : u.getTypeDecls()) {
+        if (t instanceof ClassTree c && c.getSimpleName().contentEquals(simple) && u.getPackageName() != null) {
+          return u.getPackageName() + "." + simple;
+        }
+      }
+    }
+    return null;
+  }
+
+  String javaClass(String simple) {
+    for (String p : List.of("java.util", "java.util.function", "java.util.stream", "java.util.concurrent", "java.io", "java.nio.file", "java.time")) {
+      if (task.getElements().getTypeElement(p + "." + simple) != null) {
+        return p + "." + simple;
+      }
+    }
+    return null;
+  }
+
+  /** 已知的 FRC 廠商套件 → 顯示名稱。 */
+  static final Map<String, String> KNOWN = new LinkedHashMap<>();
+
+  static {
+    KNOWN.put("com.ctre", "CTRE Phoenix 6");
+    KNOWN.put("com.revrobotics", "REVLib");
+    KNOWN.put("com.pathplanner", "PathPlannerLib");
+    KNOWN.put("org.photonvision", "PhotonLib");
+    KNOWN.put("org.littletonrobotics", "AdvantageKit");
+    KNOWN.put("choreo", "ChoreoLib");
+    KNOWN.put("com.reduxrobotics", "ReduxLib");
+    KNOWN.put("com.studica", "Studica");
+    KNOWN.put("com.thethriftybot", "ThriftyLib");
+    KNOWN.put("swervelib", "YAGSL");
+    KNOWN.put("dev.doglog", "DogLog");
+    KNOWN.put("yams", "YAMS");
+    KNOWN.put("com.playingwithfusion", "Playing With Fusion");
+    KNOWN.put("au.grapplerobotics", "Grapple");
+    KNOWN.put("com.lumynlabs", "LumynLabs");
+  }
+
+  /** 同一家廠商的其他類別找得到，代表函式庫有載入，找不到的套件就是真的不存在。 */
+  boolean vendorInstalled(String pkg) {
+    String[] p = pkg.split("\\.");
+    String head = KNOWN.keySet().stream().filter(k -> pkg.equals(k) || pkg.startsWith(k + ".")).findFirst()
+        .orElse(p.length > 1 ? p[0] + "." + p[1] : pkg);
+    return names.hasPackage(head);
+  }
+
+  /** vendordeps 或 build.gradle 有提到這個套件的某一段名稱（例如 bline、limelightvision）。 */
+  boolean declared(String pkg) {
+    String all = (String.join(" ", project.vendorGroups) + " " + String.join(" ", project.vendordepNames) + " " + project.gradleText).toLowerCase(Locale.ROOT);
+    String known = vendorName(pkg).toLowerCase(Locale.ROOT).split(" ")[0];
+    return all.contains(known) || Arrays.stream(pkg.toLowerCase(Locale.ROOT).split("\\.")).limit(5)
+        .anyMatch(x -> x.length() > 3 && !Set.of("wpilib", "robot", "first", "util", "github", "java", "main", "subsystems", "mechanisms", "commands", "command", "routines", "opmode", "opmodes", "constants", "hardware", "drive", "autos", "auto").contains(x) && all.contains(x));
+  }
+
+  /** 有 build.gradle，但 vendordeps 和 build.gradle 都沒提到這個函式庫，也沒有 libs 資料夾。 */
+  boolean notDeclared(String pkg) {
+    return project.gradleFile != null && !declared(pkg) && !Files.isDirectory(project.root.resolve("libs"));
+  }
+
+  static String vendorName(String pkg) {
+    for (var e : KNOWN.entrySet()) {
+      if (pkg.equals(e.getKey()) || pkg.startsWith(e.getKey() + ".")) {
+        return e.getValue();
+      }
     }
     String[] p = pkg.split("\\.");
     return p.length > 1 ? p[0] + "." + p[1] : pkg;
+  }
+
+  // ---- 缺函式庫造成的連鎖錯誤
+
+  /** 這個專案類別的上層來自找不到的廠商函式庫，所以它有哪些方法無法判斷。 */
+  boolean isTainted(Element e) {
+    if (thirdPartyMissing.isEmpty() || !(e instanceof TypeElement t)) {
+      return false;
+    }
+    String q = t.getQualifiedName().toString();
+    if (tainted.contains(q)) {
+      return true;
+    }
+    if (q.startsWith("java.") || q.startsWith("org.wpilib.") || !untainted.add(q)) {
+      return false;
+    }
+    var up = new ArrayList<TypeMirror>(t.getInterfaces());
+    up.add(t.getSuperclass());
+    for (TypeMirror m : up) {
+      boolean bad = m.getKind() == TypeKind.ERROR
+          ? mentionsVendor(m.toString()) || wildcardFiles.stream().anyMatch(f -> f.getFileName().toString().equals(t.getSimpleName() + ".java"))
+          : m instanceof DeclaredType d && isTainted(d.asElement());
+      if (bad) {
+        tainted.add(q);
+        untainted.remove(q);
+        return true;
+      }
+    }
+    return isTainted(t.getEnclosingElement());
+  }
+
+  boolean mentionsVendor(String s) {
+    Matcher m = Pattern.compile("[A-Za-z_$][\\w$]*").matcher(s);
+    while (m.find()) {
+      if (vendorSimpleNames.contains(m.group())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 錯誤發生的位置在哪個類別裡。 */
+  TypeElement classAt(CompilationUnitTree cu, Diagnostic<?> d) {
+    if (cu == null) {
+      return null;
+    }
+    var hit = new TypeElement[1];
+    var sp = trees.getSourcePositions();
+    new TreePathScanner<Void, Void>() {
+      @Override
+      public Void visitClass(ClassTree n, Void p) {
+        if (sp.getStartPosition(cu, n) <= d.getPosition() && d.getPosition() <= sp.getEndPosition(cu, n)
+            && trees.getElement(getCurrentPath()) instanceof TypeElement t) {
+          hit[0] = t;
+        }
+        return super.visitClass(n, p);
+      }
+    }.scan(new TreePath(cu), null);
+    return hit[0];
+  }
+
+  /** 訊息提到的專案類別，有沒有任何一個是繼承自找不到的函式庫。 */
+  boolean mentionsTainted(String msg) {
+    if (mentionsVendor(msg)) {
+      return true;
+    }
+    Matcher m = Pattern.compile("(?:[a-z_][\\w]*\\.)*[A-Z][\\w$]*").matcher(msg);
+    while (m.find()) {
+      String n = m.group();
+      if (isTainted(task.getElements().getTypeElement(n)) || tainted.stream().anyMatch(t -> t.endsWith("." + n))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 缺函式庫時無法判斷真假的錯誤：記到「沒檢查到」，不能叫人去改。 */
+  boolean uncertain(Diagnostic<? extends JavaFileObject> d, CompilationUnitTree cu, String msg, String code) {
+    if (thirdPartyMissing.isEmpty()) {
+      return false;
+    }
+    TypeElement recv = receiverAt(cu, d);
+    boolean maybe;
+    if (recv != null) {
+      maybe = isTainted(recv);
+    } else if (code.startsWith("compiler.err.cant.resolve") || code.contains("does.not.override")) {
+      maybe = isTainted(classAt(cu, d)) && !msg.matches("(?s).*symbol:\\s+class.*") || mentionsTainted(msg);
+    } else {
+      maybe = mentionsTainted(msg);
+    }
+    maybe |= (recv == null || code.startsWith("compiler.err.cant.apply")) && usesTainted(cu, d);
+    if (maybe) {
+      skip(d, msg);
+    }
+    return maybe;
+  }
+
+  void autoLogged(Diagnostic<? extends JavaFileObject> d, String msg) {
+    skip(d, msg);
+    project.gaps.put("有些類別要由註解處理器產生（例如 *AutoLogged、Epilogue），現在還沒有", "先執行一次 gradlew build");
+  }
+
+  /** 出錯的那個呼叫，參數裡有沒有用到繼承自找不到的函式庫的類別。 */
+  boolean usesTainted(CompilationUnitTree cu, Diagnostic<?> d) {
+    if (cu == null) {
+      return false;
+    }
+    var sp = trees.getSourcePositions();
+    var call = new TreePath[1];
+    new TreePathScanner<Void, Void>() {
+      @Override
+      public Void scan(Tree t, Void p) {
+        if ((t instanceof MethodInvocationTree || t instanceof NewClassTree)
+            && sp.getStartPosition(cu, t) <= d.getPosition() && d.getPosition() <= sp.getEndPosition(cu, t)) {
+          call[0] = new TreePath(getCurrentPath(), t);
+        }
+        return super.scan(t, p);
+      }
+    }.scan(new TreePath(cu), null);
+    if (call[0] == null) {
+      return false;
+    }
+    var hit = new boolean[1];
+    new TreePathScanner<Void, Void>() {
+      void look() {
+        Element e = trees.getElement(getCurrentPath());
+        TypeMirror t = trees.getTypeMirror(getCurrentPath());
+        hit[0] |= isTainted(e) || t instanceof DeclaredType dt && isTainted(dt.asElement());
+      }
+
+      @Override
+      public Void visitIdentifier(IdentifierTree n, Void p) {
+        look();
+        return null;
+      }
+
+      @Override
+      public Void visitMemberSelect(MemberSelectTree n, Void p) {
+        look();
+        return super.visitMemberSelect(n, p);
+      }
+    }.scan(call[0], null);
+    return hit[0];
+  }
+
+  void skip(Diagnostic<? extends JavaFileObject> d, String msg) {
+    repeated = true;
+    String at = (d.getSource() == null ? "專案" : shown(pathOf(d.getSource()))) + ":" + d.getLineNumber();
+    skipped.putIfAbsent(at, msg.lines().map(String::strip).limit(3).collect(Collectors.joining("；")));
   }
 
   void explain(Diagnostic<? extends JavaFileObject> d) {
@@ -541,6 +727,15 @@ public final class V3Check {
         units.stream().filter(u -> u.getSourceFile().equals(d.getSource())).findFirst().orElse(null);
     long line = d.getLineNumber();
 
+    if (project.generated() != null && file.startsWith(project.generated())) {
+      repeated = true;
+      project.gaps.putIfAbsent("註解處理器產生的舊檔案有錯誤，沒有列出", "執行一次 gradlew build 重新產生");
+      return;
+    }
+    if (code.contains("illegal.char.for.encoding")) {
+      push(Level.MUST, "編碼", file, line, "這個檔案不是 UTF-8 編碼，中文會變成亂碼，建置也會失敗", "在 VS Code 右下角點編碼名稱，選「以編碼重新開啟」原本的編碼（通常是 Big5），再選「以編碼儲存」UTF-8");
+      return;
+    }
     // 官方編譯外掛
     if (code.contains("proc.messager")) {
       explainPlugin(msg, file, line);
@@ -551,20 +746,37 @@ public final class V3Check {
       if (pkg.find()) {
         String p = pkg.group(1);
         if (p.matches("[A-Z]\\w*")) { // 其實是找不到類別（例如 Constants.Intake）
-          if (!missingSimpleNames.contains(p)) {
-            missingSimpleNames.add(p);
+          if (vendorSimpleNames.contains(p) || wildcardFiles.contains(file)) {
+            skip(d, msg);
+          } else if (missingSimpleNames.add(p)) {
             push(Level.MUST, "找不到", file, line, "找不到類別 " + p, classHint(p));
+          } else {
+            repeated = true;
           }
           return;
         }
-        if (p.startsWith("edu.wpi.first")) {
-          return; // 已由 V2 規則回報
+        if (p.startsWith("edu.wpi.first") && reported("V2", file, line)) {
+          repeated = true;
+          return;
         }
-        if (!isWpilib(p) && thirdPartyMissing.contains(vendorName(p))) {
-          skippedErrors++;
+        if (importAt(cu, line) instanceof String im && im.endsWith("AutoLogged")) {
+          autoLogged(d, msg);
+          return;
+        }
+        if (!isWpilib(p) && !vendorInstalled(p) && !notDeclared(p)
+            && (thirdPartyMissing.contains(vendorName(p)) || KNOWN.containsValue(vendorName(p)))) {
+          thirdPartyMissing.add(vendorName(p));
+          skip(d, msg);
           return;
         }
         String imported = importAt(cu, line);
+        if (!isWpilib(p) && notDeclared(p) && KNOWN.containsValue(vendorName(p)) && !vendorInstalled(p)) {
+          push(Level.MUST, "找不到", file, line, "專案沒有安裝 " + vendorName(p) + "（" + p + "）", "在 VS Code 的 WPILib Vendor Dependencies 安裝它；如果沒有要用這家的硬體，就移除這段程式");
+          if (imported != null) {
+            missingSimpleNames.add(imported.substring(imported.lastIndexOf('.') + 1));
+          }
+          return;
+        }
         if (imported != null) {
           String simple = imported.substring(imported.lastIndexOf('.') + 1);
           var where = names.locations(simple);
@@ -577,6 +789,9 @@ public final class V3Check {
         return;
       }
       explainSymbol(d, msg, file, cu, line);
+      return;
+    }
+    if (uncertain(d, cu, msg, code)) {
       return;
     }
     if (code.startsWith("compiler.err.cant.apply")) {
@@ -657,14 +872,14 @@ public final class V3Check {
   }
 
   String ownPackageHint(String p, String simple) {
-    for (var u : units) {
-      for (var t : u.getTypeDecls()) {
-        if (t instanceof ClassTree c && c.getSimpleName().contentEquals(simple) && u.getPackageName() != null) {
-          return "這個類別在你的專案裡：import " + u.getPackageName() + "." + simple + ";";
-        }
-      }
+    String own = ownClass(simple), java = javaClass(simple);
+    if (own != null) {
+      return "這個類別在你的專案裡：import " + own + ";";
     }
-    return isWpilib(p) ? "2027 Alpha 7 沒有這個套件，用 check api " + simple + " 查正確位置" : "確認名稱和套件。專案根套件要跟現有檔案一致；真的沒有這個檔案就先建立它";
+    if (java != null && !simple.isEmpty()) {
+      return "正確匯入：import " + java + ";";
+    }
+    return isWpilib(p) ? "這一版 WPILib 沒有這個套件，用 check api " + simple + " 查正確位置" : "確認名稱和套件。專案根套件要跟現有檔案一致；真的沒有這個檔案就先建立它";
   }
 
   static String importAt(CompilationUnitTree cu, long line) {
@@ -681,13 +896,20 @@ public final class V3Check {
   }
 
   void push(Level level, String rule, Path file, long line, String problem, String fix) {
+    if (project.approximate && level == Level.MUST && Set.of("找不到", "參數", "單位", "編譯").contains(rule)) {
+      level = Level.ASK;
+      fix = "先確認你用的版本有沒有這個寫法（這裡是拿 " + project.version + " 比對）。" + fix;
+    }
     var f = new Finding(level, rule, file, line, problem, fix);
+    repeated = true;
     if (!findings.contains(f)) {
       findings.add(f);
     }
   }
 
   void explainPlugin(String msg, Path file, long line) {
+    // 新版外掛會加上前綴，並提示用 @SuppressWarnings 關掉；這裡不要把關掉檢查的方法告訴 AI
+    msg = msg.replaceFirst("^\\[WPILib\\]\\s*", "").replaceAll("\\s*If this is intentional.*", "").strip();
     if (msg.startsWith("Missing call to")) {
       push(Level.MUST, "迴圈", file, line, "while 迴圈裡沒有讓出控制權，機器人會卡死",
           "在迴圈裡每一圈都會執行到的地方加 coroutine.yield();");
@@ -700,6 +922,8 @@ public final class V3Check {
     } else if (msg.contains("Commands must be used")) {
       push(Level.MUST, "命令", file, line, "建立了命令卻沒有使用，這一行不會有任何動作",
           "流程中用 coroutine.await(...) 或 coroutine.fork(...)；按鍵用 trigger.onTrue(...)；其他地方用 Scheduler.getDefault().schedule(...)");
+    } else if (msg.contains("NoDiscard") && !msg.contains("command3")) {
+      push(Level.MUST, "官方檢查", file, line, "這個方法會回傳新的結果，不會改變原本的物件，但你沒有用到回傳值", "把結果存起來再用，例如 x = x.方法(...);");
     } else if (msg.contains("NoDiscard") || msg.contains("Builder")) {
       push(Level.MUST, "命名", file, line, "命令只寫了一半就丟掉", "補上 .named(\"名稱\")，並且回傳、綁定或排程它");
     } else if (msg.contains("OpMode") || msg.contains("@Autonomous") || msg.contains("@Teleop") || msg.contains("@Utility")) {
@@ -724,11 +948,20 @@ public final class V3Check {
         name = st.group(1);
       }
     }
-    if (missingSimpleNames.contains(name)) {
-      if (!thirdPartyMissing.isEmpty() && names.locations(name).isEmpty() && names.v2Class(name) == null) {
-        skippedErrors++;
+    if (!kind.equals("method") && missingSimpleNames.contains(name)) {
+      if (vendorSimpleNames.contains(name)) {
+        skip(d, msg);
+      } else {
+        repeated = true; // 匯入那一行已經回報過
       }
-      return; // 匯入那一行已經回報過
+      return;
+    }
+    if (uncertain(d, cu, msg, d.getCode())) {
+      return;
+    }
+    if (name.endsWith("AutoLogged") || String.valueOf(importAt(cu, line)).endsWith("AutoLogged") || project.generated() == null && name.equals("Epilogue") && names.locations(name).isEmpty()) {
+      autoLogged(d, msg);
+      return;
     }
     TypeElement receiver = receiverAt(cu, d);
     if (receiver != null) {
@@ -762,6 +995,10 @@ public final class V3Check {
       name = imported.substring(imported.lastIndexOf('.') + 1);
       missingSimpleNames.add(name);
     }
+    if (imported == null && wildcardFiles.contains(file)) {
+      skip(d, msg); // 可能來自找不到的廠商套件
+      return;
+    }
     var where = names.locations(name).stream().filter(n -> !n.contains(".command2.")).toList();
     String v2 = names.v2Class(name);
     if (kind.equals("class") || imported != null || kind.equals("variable")) {
@@ -781,10 +1018,6 @@ public final class V3Check {
     }
     if (imported != null && !isWpilib(imported)) {
       push(Level.MUST, "找不到", file, line, "專案裡沒有 " + imported, classHint(name));
-      return;
-    }
-    if (filesWithMissing.contains(file) && !kind.equals("method")) {
-      skippedErrors++;
       return;
     }
     String advice = names.bareMethod(name);
@@ -895,1495 +1128,15 @@ public final class V3Check {
     return type.replaceAll("@[\\w.]+(\\([^)]*\\))?\\s*", "").replaceAll("\\b(?:[a-z_][\\w]*\\.)+(?=[A-Z])", "").replace(",", ", ");
   }
 
-  // ------------------------------------------------------------------ v3 架構規則
-
-  record CommandInfo(boolean never, boolean needsThis) {}
-
-  final class Rules {
-    final Map<Element, CommandInfo> commands = new HashMap<>();
-    final Map<Element, MethodTree> methods = new HashMap<>();
-    final Map<Element, CompilationUnitTree> methodUnits = new HashMap<>();
-    final Map<Element, ClassTree> classes = new LinkedHashMap<>();
-    final Map<Element, CompilationUnitTree> classUnits = new HashMap<>();
-    final Set<Element> resolving = new HashSet<>();
-    final Set<Element> hasDefault = new HashSet<>();
-    final Set<Element> idleDefault = new HashSet<>();
-
-    void check() {
-      for (var cu : units) {
-        checkPackage(cu);
-        new TreePathScanner<Void, Void>() {
-          @Override
-          public Void visitClass(ClassTree n, Void p) {
-            Element e = trees.getElement(getCurrentPath());
-            if (e != null) {
-              classes.put(e, n);
-              classUnits.put(e, cu);
-            }
-            return super.visitClass(n, p);
-          }
-
-          @Override
-          public Void visitMethod(MethodTree n, Void p) {
-            Element e = trees.getElement(getCurrentPath());
-            if (e != null) {
-              methods.put(e, n);
-              methodUnits.put(e, cu);
-            }
-            return super.visitMethod(n, p);
-          }
-        }.scan(new TreePath(cu), null);
-      }
-      for (var cu : units) {
-        new DefaultCommandScanner(cu).scan(new TreePath(cu), null);
-      }
-      for (var cu : units) {
-        new BodyScanner(cu).scan(new TreePath(cu), null);
-      }
-      checkMechanisms();
-      checkScheduler();
-      checkDuplicates();
-      checkOpModes();
-    }
-
-    // ---- 型別工具
-
-    boolean isType(TypeMirror t, String name) {
-      if (t == null || t.getKind() != TypeKind.DECLARED) {
-        return false;
-      }
-      TypeElement target = task.getElements().getTypeElement(name);
-      return target != null
-          && task.getTypes().isAssignable(task.getTypes().erasure(t), task.getTypes().erasure(target.asType()));
-    }
-
-    boolean isType(CompilationUnitTree cu, Tree t, String name) {
-      TreePath p = trees.getPath(cu, t);
-      return p != null && isType(trees.getTypeMirror(p), name);
-    }
-
-    Element element(CompilationUnitTree cu, Tree t) {
-      TreePath p = trees.getPath(cu, t);
-      return p == null ? null : trees.getElement(p);
-    }
-
-    String owner(Element e) {
-      return e != null && e.getEnclosingElement() instanceof TypeElement t ? t.getQualifiedName().toString() : "";
-    }
-
-    static String methodName(MethodInvocationTree n) {
-      return n.getMethodSelect() instanceof MemberSelectTree ms
-          ? ms.getIdentifier().toString()
-          : n.getMethodSelect().toString();
-    }
-
-    static ExpressionTree receiver(MethodInvocationTree n) {
-      return n.getMethodSelect() instanceof MemberSelectTree ms ? ms.getExpression() : null;
-    }
-
-    boolean implicitThis(MethodInvocationTree n) {
-      var r = receiver(n);
-      return r == null || r.toString().equals("this") || r.toString().endsWith("super");
-    }
-
-    // ---- 命令性質推導
-
-    boolean requiringHasThis(ExpressionTree e) {
-      while (e instanceof MethodInvocationTree m && methodName(m).equals("requiring")) {
-        if (m.getArguments().stream().anyMatch(a -> a.toString().equals("this"))) {
-          return true;
-        }
-        e = receiver(m);
-      }
-      return false;
-    }
-
-    CommandInfo info(CompilationUnitTree cu, ExpressionTree e) {
-      if (e instanceof ParenthesizedTree p) {
-        return info(cu, p.getExpression());
-      }
-      if (e instanceof IdentifierTree || e instanceof MemberSelectTree) {
-        Element el = element(cu, e);
-        if (el != null && (el.getKind() == ElementKind.LOCAL_VARIABLE || el.getKind() == ElementKind.FIELD)) {
-          TreePath p = trees.getPath(el);
-          if (p != null && p.getLeaf() instanceof VariableTree v && v.getInitializer() != null && resolving.add(el)) {
-            var r = info(p.getCompilationUnit(), v.getInitializer());
-            resolving.remove(el);
-            return r;
-          }
-        }
-        return new CommandInfo(false, false);
-      }
-      if (!(e instanceof MethodInvocationTree call)) {
-        return new CommandInfo(false, false);
-      }
-      String n = methodName(call);
-      var r = receiver(call);
-      if (r != null) {
-        switch (n) {
-          case "named", "withAutomaticName", "whenCanceled", "withPriority" -> {
-            return info(cu, r);
-          }
-          case "until", "withTimeout" -> {
-            var base = info(cu, r);
-            return new CommandInfo(false, base.needsThis);
-          }
-          case "andThen", "alongWith" -> {
-            var base = info(cu, r);
-            boolean argNever = call.getArguments().stream().anyMatch(a -> isType(cu, a, CMD) && info(cu, a).never);
-            return new CommandInfo(base.never || argNever, base.needsThis);
-          }
-          case "raceWith" -> {
-            var base = info(cu, r);
-            boolean allArgsNever =
-                !call.getArguments().isEmpty()
-                    && call.getArguments().stream().allMatch(a -> isType(cu, a, CMD) && info(cu, a).never);
-            return new CommandInfo(base.never && allArgsNever, base.needsThis);
-          }
-          case "executing" -> {
-            if (!call.getArguments().isEmpty()) {
-              return new CommandInfo(neverEnds(cu, call.getArguments().get(0)), requiringHasThis(r));
-            }
-          }
-          default -> {}
-        }
-      }
-      Element m = element(cu, call);
-      String own = owner(m);
-      boolean mine = implicitThis(call);
-      if (own.equals(MECH)) {
-        return switch (n) {
-          case "runRepeatedly", "idle" -> new CommandInfo(true, mine);
-          case "run" -> new CommandInfo(!call.getArguments().isEmpty() && neverEnds(cu, call.getArguments().get(0)), mine);
-          default -> new CommandInfo(false, mine);
-        };
-      }
-      if (own.equals(CMD)) {
-        List<Boolean> each = new ArrayList<>();
-        for (var a : call.getArguments()) {
-          each.add(isType(cu, a, CMD) && info(cu, a).never);
-        }
-        return switch (n) {
-          case "noRequirements" -> new CommandInfo(!call.getArguments().isEmpty() && neverEnds(cu, call.getArguments().get(0)), false);
-          case "parallel", "sequence" -> new CommandInfo(each.contains(true), false);
-          case "race" -> new CommandInfo(!each.isEmpty() && !each.contains(false), false);
-          default -> new CommandInfo(false, false);
-        };
-      }
-      return methodInfo(m);
-    }
-
-    CommandInfo methodInfo(Element m) {
-      if (m == null) {
-        return new CommandInfo(false, false);
-      }
-      if (commands.containsKey(m)) {
-        return commands.get(m);
-      }
-      MethodTree tree = methods.get(m);
-      if (tree == null || tree.getBody() == null || !resolving.add(m)) {
-        return new CommandInfo(false, false);
-      }
-      var cu = methodUnits.get(m);
-      var returns = new ArrayList<ExpressionTree>();
-      new TreeScanner<Void, Void>() {
-        @Override
-        public Void visitReturn(ReturnTree n, Void p) {
-          if (n.getExpression() != null) {
-            returns.add(n.getExpression());
-          }
-          return null;
-        }
-
-        @Override
-        public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-          return null;
-        }
-
-        @Override
-        public Void visitClass(ClassTree n, Void p) {
-          return null;
-        }
-      }.scan(tree.getBody(), null);
-      boolean never = !returns.isEmpty(), mine = false;
-      for (var r : returns) {
-        var i = info(cu, r);
-        never &= i.never;
-        mine |= i.needsThis;
-      }
-      resolving.remove(m);
-      var result = new CommandInfo(never, mine);
-      commands.put(m, result);
-      return result;
-    }
-
-    boolean neverEnds(CompilationUnitTree cu, ExpressionTree body) {
-      if (body instanceof MemberReferenceTree r) {
-        return r.getName().contentEquals("park");
-      }
-      if (!(body instanceof LambdaExpressionTree l)) {
-        return false;
-      }
-      if (l.getBody() instanceof StatementTree s) {
-        return !completes(cu, s) && !hasReturn(s);
-      }
-      return l.getBody() instanceof ExpressionTree e && blocksForever(cu, e);
-    }
-
-    static boolean hasReturn(Tree s) {
-      var hit = new boolean[1];
-      new TreeScanner<Void, Void>() {
-        @Override
-        public Void visitReturn(ReturnTree n, Void p) {
-          hit[0] = true;
-          return null;
-        }
-
-        @Override
-        public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-          return null;
-        }
-      }.scan(s, null);
-      return hit[0];
-    }
-
-    boolean blocksForever(CompilationUnitTree cu, ExpressionTree e) {
-      if (!(e instanceof MethodInvocationTree m) || receiver(m) == null || !isType(cu, receiver(m), CORO)) {
-        return false;
-      }
-      var args = m.getArguments();
-      return switch (methodName(m)) {
-        case "park" -> true;
-        case "await" -> args.size() == 1 && info(cu, args.get(0)).never;
-        case "awaitAll" -> args.stream().anyMatch(a -> isType(cu, a, CMD) && info(cu, a).never);
-        case "awaitAny" -> !args.isEmpty() && args.stream().allMatch(a -> isType(cu, a, CMD) && info(cu, a).never);
-        default -> false;
-      };
-    }
-
-    /** 這段程式有沒有可能跑到結尾。 */
-    boolean completes(CompilationUnitTree cu, StatementTree s) {
-      return switch (s) {
-        case BlockTree b -> {
-          for (var x : b.getStatements()) {
-            if (!completes(cu, x)) {
-              yield false;
-            }
-          }
-          yield true;
-        }
-        case ExpressionStatementTree x -> !blocksForever(cu, x.getExpression());
-        case IfTree i -> i.getElseStatement() == null || completes(cu, i.getThenStatement()) || completes(cu, i.getElseStatement());
-        case WhileLoopTree w -> !isTrue(w.getCondition()) || hasBreak(w.getStatement());
-        case DoWhileLoopTree w -> !isTrue(w.getCondition()) || hasBreak(w.getStatement());
-        case ForLoopTree f -> f.getCondition() != null && !isTrue(f.getCondition()) || hasBreak(f.getStatement());
-        case TryTree t -> completes(cu, t.getBlock()) || t.getCatches().stream().anyMatch(c -> completes(cu, c.getBlock()));
-        case LabeledStatementTree l -> completes(cu, l.getStatement());
-        case ReturnTree r -> false;
-        case ThrowTree r -> false;
-        default -> true;
-      };
-    }
-
-    static boolean isTrue(ExpressionTree e) {
-      while (e instanceof ParenthesizedTree p) {
-        e = p.getExpression();
-      }
-      return e instanceof LiteralTree l && Boolean.TRUE.equals(l.getValue());
-    }
-
-    static boolean hasBreak(StatementTree body) {
-      var hit = new boolean[1];
-      new TreeScanner<Void, Integer>() {
-        @Override
-        public Void visitBreak(BreakTree n, Integer d) {
-          if (d == 0 || n.getLabel() != null) {
-            hit[0] = true;
-          }
-          return null;
-        }
-
-        @Override
-        public Void visitWhileLoop(WhileLoopTree n, Integer d) {
-          return super.visitWhileLoop(n, d + 1);
-        }
-
-        @Override
-        public Void visitForLoop(ForLoopTree n, Integer d) {
-          return super.visitForLoop(n, d + 1);
-        }
-
-        @Override
-        public Void visitEnhancedForLoop(EnhancedForLoopTree n, Integer d) {
-          return super.visitEnhancedForLoop(n, d + 1);
-        }
-
-        @Override
-        public Void visitDoWhileLoop(DoWhileLoopTree n, Integer d) {
-          return super.visitDoWhileLoop(n, d + 1);
-        }
-
-        @Override
-        public Void visitSwitch(SwitchTree n, Integer d) {
-          return super.visitSwitch(n, d + 1);
-        }
-
-        @Override
-        public Void visitLambdaExpression(LambdaExpressionTree n, Integer d) {
-          return null;
-        }
-      }.scan(body, 0);
-      return hit[0];
-    }
-
-    // ---- 迴圈是否每一圈都讓出
-
-    final class YieldFlow {
-      final CompilationUnitTree cu;
-      final Set<String> kinds;
-
-      static final class Frame {
-        final String label;
-        final boolean isLoop;
-        int breakMask;
-        int continueMask;
-
-        Frame(String label, boolean isLoop) {
-          this.label = label;
-          this.isLoop = isLoop;
-        }
-      }
-
-      final Deque<Frame> frames = new ArrayDeque<>();
-      String pendingLabel = null;
-
-      YieldFlow(CompilationUnitTree cu, Set<String> kinds) {
-        this.cu = cu;
-        this.kinds = kinds;
-      }
-
-      Frame target(String label, boolean wantLoop) {
-        for (Frame f : frames) {
-          if (label != null) {
-            if (label.equals(f.label)) {
-              return f;
-            }
-          } else if (!wantLoop || f.isLoop) {
-            return f;
-          }
-        }
-        return null;
-      }
-
-      boolean yields(Tree t) {
-        if (t == null) {
-          return false;
-        }
-        var hit = new boolean[1];
-        new TreeScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-            var r = receiver(n);
-            if (r != null && kinds.contains(methodName(n)) && isType(cu, r, CORO)) {
-              hit[0] = true;
-            }
-            for (var a : n.getArguments()) { // 把 coroutine 交給別的方法，當作會讓出
-              if (a instanceof IdentifierTree && isType(cu, a, CORO)) {
-                hit[0] = true;
-              }
-            }
-            return super.visitMethodInvocation(n, p);
-          }
-
-          @Override
-          public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-            return null;
-          }
-        }.scan(t, null);
-        return hit[0];
-      }
-
-      // 位元 1：走到這裡但還沒讓出；位元 2：已經讓出
-      int exec(StatementTree s, int in) {
-        if (s == null || in == 0) {
-          return in;
-        }
-        String lbl = pendingLabel;
-        pendingLabel = null;
-        switch (s) {
-          case LabeledStatementTree l -> {
-            String prev = pendingLabel;
-            pendingLabel = l.getLabel().toString();
-            int r = exec(l.getStatement(), in);
-            pendingLabel = prev;
-            return r;
-          }
-          case BlockTree b -> {
-            Frame f = lbl != null ? new Frame(lbl, false) : null;
-            if (f != null) {
-              frames.push(f);
-            }
-            for (var x : b.getStatements()) {
-              in = exec(x, in);
-            }
-            if (f != null) {
-              frames.pop();
-              in |= f.breakMask;
-            }
-            return in;
-          }
-          case IfTree i -> {
-            if (yields(i.getCondition())) {
-              in = 2;
-            }
-            return exec(i.getThenStatement(), in) | exec(i.getElseStatement(), in);
-          }
-          case ReturnTree r -> {
-            return 0;
-          }
-          case ThrowTree r -> {
-            return 0;
-          }
-          case BreakTree b -> {
-            Frame t = target(b.getLabel() == null ? null : b.getLabel().toString(), false);
-            if (t != null) {
-              t.breakMask |= in;
-            }
-            return 0;
-          }
-          case ContinueTree c -> {
-            Frame t = target(c.getLabel() == null ? null : c.getLabel().toString(), true);
-            if (t != null) {
-              t.continueMask |= in;
-            }
-            return 0;
-          }
-          case WhileLoopTree w -> {
-            return yields(w.getCondition()) ? 2 : nested(w.getStatement(), in, isTrue(w.getCondition()), lbl);
-          }
-          case DoWhileLoopTree w -> {
-            Frame f = new Frame(lbl, true);
-            frames.push(f);
-            int bodyOut = exec(w.getStatement(), in) | f.continueMask;
-            frames.pop();
-            if (yields(w.getCondition())) {
-              return 2 | f.breakMask;
-            }
-            return isTrue(w.getCondition()) ? f.breakMask : (bodyOut | f.breakMask);
-          }
-          case ForLoopTree f -> {
-            return nested(f.getStatement(), in, f.getCondition() == null || isTrue(f.getCondition()), lbl);
-          }
-          case EnhancedForLoopTree f -> {
-            return nested(f.getStatement(), in, false, lbl);
-          }
-          case TryTree t -> {
-            int r = exec(t.getBlock(), in);
-            for (var c : t.getCatches()) {
-              r |= exec(c.getBlock(), in);
-            }
-            return t.getFinallyBlock() == null ? r : exec(t.getFinallyBlock(), r);
-          }
-          case SwitchTree sw -> {
-            Frame f = new Frame(lbl, false);
-            frames.push(f);
-            boolean hasDefault =
-                sw.getCases().stream()
-                    .anyMatch(
-                        c ->
-                            c.getLabels().stream().anyMatch(l -> l instanceof DefaultCaseLabelTree)
-                                || (c.getCaseKind() == CaseTree.CaseKind.STATEMENT && c.getLabels().isEmpty()));
-            int r = hasDefault ? 0 : in;
-            int fall = 0;
-            for (var c : sw.getCases()) {
-              if (c.getStatements() != null) {
-                int k = in | fall;
-                for (var x : c.getStatements()) {
-                  k = exec(x, k);
-                }
-                fall = k;
-              } else if (c.getBody() instanceof StatementTree x) {
-                r |= exec(x, in);
-                fall = 0;
-              }
-            }
-            frames.pop();
-            return r | fall | f.breakMask;
-          }
-          default -> {
-            return yields(s) ? 2 : in;
-          }
-        }
-      }
-
-      int nested(StatementTree body, int in, boolean endless, String lbl) {
-        Frame f = new Frame(lbl, true);
-        frames.push(f);
-        int r = exec(body, in) | f.breakMask;
-        frames.pop();
-        return endless ? f.breakMask : (in | r);
-      }
-
-      boolean everyRound(StatementTree body, String outerLabel) {
-        Frame root = new Frame(outerLabel, true);
-        frames.push(root);
-        int out = exec(body, 1);
-        frames.pop();
-        return (out & 1) == 0 && (root.continueMask & 1) == 0;
-      }
-    }
-
-    // ---- 逐一走訪程式本體
-
-    final class BodyScanner extends TreePathScanner<Void, Void> {
-      final CompilationUnitTree cu;
-      final Deque<Boolean> inCoroutine = new ArrayDeque<>();
-
-      BodyScanner(CompilationUnitTree cu) {
-        this.cu = cu;
-        inCoroutine.push(false);
-      }
-
-      boolean takesCoroutine(List<? extends VariableTree> params) {
-        for (var v : params) {
-          Element e = element(cu, v);
-          if (e != null && isType(e.asType(), CORO)) {
-            return true;
-          }
-        }
-        return false;
-      }
-
-      @Override
-      public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-        boolean c = takesCoroutine(n.getParameters());
-        inCoroutine.push(c);
-        if (c && n.getBody() instanceof BlockTree b) {
-          checkOrder(b);
-        }
-        super.visitLambdaExpression(n, p);
-        inCoroutine.pop();
-        return null;
-      }
-
-      @Override
-      public Void visitMethod(MethodTree n, Void p) {
-        boolean c = takesCoroutine(n.getParameters());
-        inCoroutine.push(c);
-        if (c && n.getBody() != null) {
-          checkOrder(n.getBody());
-        }
-        super.visitMethod(n, p);
-        inCoroutine.pop();
-        return null;
-      }
-
-      @Override
-      public Void visitAnnotation(AnnotationTree n, Void p) {
-        String ann = n.getAnnotationType().toString();
-        if (ann.equals("SuppressWarnings") || ann.endsWith(".SuppressWarnings")) {
-          var bad = new String[1];
-          new TreeScanner<Void, Void>() {
-            @Override
-            public Void visitLiteral(LiteralTree l, Void q) {
-              if (l.getValue() instanceof String s && (s.equals("all") || s.startsWith("WPILib."))) {
-                bad[0] = s;
-              }
-              return super.visitLiteral(l, q);
-            }
-          }.scan(n, null);
-          if (bad[0] != null) {
-            add(Level.MUST, "官方檢查", cu, n,
-                "禁止用 @SuppressWarnings(\"" + bad[0] + "\") 關掉 WPILib 檢查（會讓無窮迴圈或漏用命令的錯誤溜過去）",
-                "移除這個 @SuppressWarnings，直接修正原本的程式碼問題");
-          }
-        }
-        return super.visitAnnotation(n, p);
-      }
-
-      void loop(StatementTree loop, StatementTree body, ExpressionTree cond, boolean pluginCovers) {
-        if (!inCoroutine.peek()) {
-          return;
-        }
-        String outerLabel = null;
-        TreePath parent = getCurrentPath().getParentPath();
-        if (parent != null && parent.getLeaf() instanceof LabeledStatementTree lt) {
-          outerLabel = lt.getLabel().toString();
-        }
-        Set<String> any = new HashSet<>(STRONG);
-        any.addAll(WEAK);
-        var all = new YieldFlow(cu, any);
-        if (cond != null && all.yields(cond)) {
-          return;
-        }
-        if (!all.yields(body)) {
-          if (!pluginCovers) {
-            add(Level.MUST, "迴圈", cu, loop, "迴圈裡沒有讓出控制權，機器人會卡死（官方編譯器只檢查 while，這裡不會報錯）",
-                "在迴圈裡每一圈都會執行到的地方加 coroutine.yield();");
-          }
-          return;
-        }
-        if (!all.everyRound(body, outerLabel)) {
-          add(Level.MUST, "迴圈", cu, loop, "有一條路徑整圈都沒有讓出控制權（例如 yield 只寫在 if 裡，或 continue 跳過了它），會卡死",
-              "把 coroutine.yield(); 移到迴圈最後一行，並確認 continue 之前也有讓出");
-          return;
-        }
-        if (!new YieldFlow(cu, STRONG).everyRound(body, outerLabel)) {
-          add(Level.TIP, "迴圈", cu, loop, "這一圈只靠 await／waitUntil 讓出。如果條件已經成立、或命令瞬間完成，就完全不會讓出而卡死",
-              "不確定時在迴圈最後加一行 coroutine.yield(); 最多多等 20 毫秒");
-        }
-      }
-
-      @Override
-      public Void visitWhileLoop(WhileLoopTree n, Void p) {
-        loop(n, n.getStatement(), n.getCondition(), true);
-        return super.visitWhileLoop(n, p);
-      }
-
-      @Override
-      public Void visitDoWhileLoop(DoWhileLoopTree n, Void p) {
-        loop(n, n.getStatement(), n.getCondition(), false);
-        return super.visitDoWhileLoop(n, p);
-      }
-
-      @Override
-      public Void visitForLoop(ForLoopTree n, Void p) {
-        boolean counted = n.getCondition() != null && !n.getUpdate().isEmpty() && !isTrue(n.getCondition());
-        if (!counted) {
-          loop(n, n.getStatement(), n.getCondition(), false);
-        }
-        return super.visitForLoop(n, p);
-      }
-
-      @Override
-      public Void visitTry(TryTree n, Void p) {
-        if (inCoroutine.peek() && n.getFinallyBlock() != null) {
-          add(Level.ASK, "收尾", cu, n.getFinallyBlock(),
-              "命令被取消時，協程裡的 finally 區塊不會執行，放在裡面的收尾動作會漏掉",
-              "取消收尾改寫在 .whenCanceled(...)，自然結束的收尾寫在命令本體最後一行");
-        }
-        return super.visitTry(n, p);
-      }
-
-      /** await 永不結束的命令、fork 之後又搶同一個機構。 */
-      void checkOrder(BlockTree body) {
-        new TreePathScanner<Void, Boolean>() {
-          Map<String, String> forked = new LinkedHashMap<>();
-
-          @Override
-          public Void visitBlock(BlockTree b, Boolean more) {
-            var list = b.getStatements();
-            for (int i = 0; i < list.size(); i++) {
-              scan(list.get(i), more || i + 1 < list.size());
-            }
-            return null;
-          }
-
-          @Override
-          public Void visitIf(IfTree n, Boolean more) {
-            scan(n.getCondition(), true);
-            var before = new LinkedHashMap<>(forked);
-            scan(n.getThenStatement(), more);
-            var afterThen = new LinkedHashMap<>(forked);
-            boolean thenCompletes = completes(cu, n.getThenStatement());
-            forked = new LinkedHashMap<>(before);
-            boolean elseCompletes = true;
-            if (n.getElseStatement() != null) {
-              scan(n.getElseStatement(), more);
-              elseCompletes = completes(cu, n.getElseStatement());
-            }
-            if (!elseCompletes) {
-              forked = thenCompletes ? afterThen : new LinkedHashMap<>();
-            } else if (thenCompletes) {
-              afterThen.forEach(forked::putIfAbsent);
-            }
-            return null;
-          }
-
-          @Override
-          public Void visitSwitch(SwitchTree n, Boolean more) {
-            scan(n.getExpression(), true);
-            var before = new LinkedHashMap<>(forked);
-            var merged = new LinkedHashMap<String, String>();
-            for (var c : n.getCases()) {
-              forked = new LinkedHashMap<>(before);
-              if (c.getStatements() != null) {
-                var stmts = c.getStatements();
-                for (int i = 0; i < stmts.size(); i++) {
-                  scan(stmts.get(i), more || i + 1 < stmts.size());
-                }
-              } else if (c.getBody() != null) {
-                scan(c.getBody(), more);
-              }
-              forked.forEach(merged::putIfAbsent);
-            }
-            forked = merged;
-            return null;
-          }
-
-          @Override
-          public Void visitWhileLoop(WhileLoopTree n, Boolean more) {
-            scan(n.getStatement(), true);
-            return null;
-          }
-
-          @Override
-          public Void visitDoWhileLoop(DoWhileLoopTree n, Boolean more) {
-            scan(n.getStatement(), true);
-            return null;
-          }
-
-          @Override
-          public Void visitForLoop(ForLoopTree n, Boolean more) {
-            scan(n.getStatement(), true);
-            return null;
-          }
-
-          @Override
-          public Void visitEnhancedForLoop(EnhancedForLoopTree n, Boolean more) {
-            scan(n.getStatement(), true);
-            return null;
-          }
-
-          @Override
-          public Void visitLambdaExpression(LambdaExpressionTree n, Boolean more) {
-            return null;
-          }
-
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree n, Boolean more) {
-            var r = receiver(n);
-            if (r != null && isType(cu, r, CORO)) {
-              String name = methodName(n);
-              if (Boolean.TRUE.equals(more) && blocksForever(cu, n) && !name.equals("park")) {
-                add(Level.MUST, "await", cu, n, "await 了一個永遠不會結束的命令，後面的程式永遠不會執行",
-                    "持續動作改用 coroutine.fork(...) 放背景；或加上 .withTimeout(...)、.until(...) 讓它會結束");
-              }
-              if (name.equals("fork") || name.startsWith("await")) {
-                for (var a : n.getArguments()) {
-                  if (!(a instanceof MethodInvocationTree call) || !isType(cu, a, CMD)) {
-                    continue;
-                  }
-                  var i = info(cu, call);
-                  if (!i.needsThis) {
-                    continue;
-                  }
-                  var owner = rootCall(call);
-                  String key = implicitThis(owner) ? "this" : receiver(owner).toString();
-                  String previous = forked.get(key);
-                  if (previous != null) {
-                    add(Level.ASK, "搶機構", cu, n,
-                        "前面 fork 的 " + previous + " 跟這裡用同一個機構，會被這一行取消",
-                        "只是要等條件的話，改用 coroutine.waitUntil(() -> 條件, Seconds.of(秒數))，不要寫成占用機構的命令。刻意要取代的話，在這行加註解 // v3ok: 原因");
-                    forked.remove(key);
-                  }
-                  if (name.equals("fork") && i.never) {
-                    forked.put(key, call.toString());
-                  }
-                }
-              }
-            }
-            return super.visitMethodInvocation(n, more);
-          }
-        }.scan(trees.getPath(cu, body), false);
-      }
-
-      static MethodInvocationTree rootCall(MethodInvocationTree n) {
-        while (Set.of("withTimeout", "until", "named", "withAutomaticName", "whenCanceled", "withPriority", "andThen", "alongWith", "raceWith").contains(methodName(n))
-            && receiver(n) instanceof MethodInvocationTree next) {
-          n = next;
-        }
-        return n;
-      }
-
-      boolean inBackgroundThread() {
-        for (TreePath p = getCurrentPath().getParentPath(); p != null; p = p.getParentPath()) {
-          Tree leaf = p.getLeaf();
-          if (leaf instanceof LambdaExpressionTree) {
-            TreePath parent = p.getParentPath();
-            if (parent != null) {
-              Tree parentLeaf = parent.getLeaf();
-              if (parentLeaf instanceof NewClassTree nc) {
-                TypeMirror t = trees.getTypeMirror(parent);
-                return isType(t, "java.lang.Thread") || isType(t, "org.wpilib.system.Notifier");
-              }
-              if (parentLeaf instanceof MethodInvocationTree call) {
-                String o = owner(element(cu, call));
-                String mn = methodName(call);
-                if (o.equals("java.lang.Thread") || o.startsWith("java.lang.Thread.Builder")
-                    || o.startsWith("java.util.concurrent.Executor")
-                    || o.equals("java.util.concurrent.CompletableFuture")
-                    || mn.equals("startPeriodic")) {
-                  return true;
-                }
-              }
-            }
-            return false;
-          }
-          if (leaf instanceof MethodTree mt) {
-            if (mt.getName().contentEquals("run") && mt.getParameters().isEmpty()) {
-              TreePath clsPath = p.getParentPath();
-              if (clsPath != null && clsPath.getLeaf() instanceof ClassTree) {
-                Element cls = trees.getElement(clsPath);
-                if (cls != null
-                    && (isType(cls.asType(), "java.lang.Thread") || isType(cls.asType(), "java.lang.Runnable"))
-                    && !isType(cls.asType(), MECH)
-                    && !isType(cls.asType(), "org.wpilib.opmode.OpMode")
-                    && !isType(cls.asType(), "org.wpilib.framework.RobotBase")) {
-                  return true;
-                }
-              }
-            }
-            return false;
-          }
-        }
-        return false;
-      }
-
-      @Override
-      public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-        Element m = element(cu, n);
-        String own = owner(m);
-        String name = methodName(n);
-        if ((own.equals("java.lang.Thread") && name.equals("sleep")
-                || own.equals("org.wpilib.system.Timer") && name.equals("delay"))
-            && !inBackgroundThread()) {
-          add(Level.MUST, "卡住", cu, n, name + " 會讓整台機器人停住，其他機構和按鍵都不會動",
-              "在命令裡改用 coroutine.wait(Seconds.of(秒數))");
-        }
-        if (receiver(n) != null && isType(cu, receiver(n), CORO) && name.equals("waitUntil") && n.getArguments().size() == 1) {
-          add(Level.TIP, "逾時", cu, n, "waitUntil 沒有設定逾時，感測器故障或機構卡住時流程會永遠停在這裡",
-              "加上逾時參數：coroutine.waitUntil(() -> 條件, Seconds.of(秒數))，並檢查 .timedOut()");
-        }
-        if (own.equals("org.wpilib.driverstation.MatchState") && name.equals("getAlliance")) {
-          checkEarlyAlliance(n);
-        }
-        if (own.equals("org.wpilib.command3.Coroutine.ForkResult") && name.equals("awaitCompletion")) {
-          add(Level.MUST, "await", cu, n, "Alpha 7 的 awaitCompletion() 有缺陷：只等一個週期就會繼續，不會等到命令結束",
-              "改用 coroutine.await(...) 或 coroutine.awaitAll(...)");
-        }
-        if (own.equals("org.wpilib.command3.Scheduler") && name.equals("schedule")) {
-          checkScheduleInOpModeCtor(n);
-        }
-        if (own.equals(CMD) && name.equals("andThen") && receiver(n) != null && info(cu, receiver(n)).never) {
-          add(Level.MUST, "await", cu, receiver(n), "前面的命令永遠不會結束，andThen 後面的命令永遠不會執行",
-              "加上 .withTimeout(...)，或改用協程：fork 持續動作，再 await 其他動作");
-        }
-        if (own.equals(CMD) && name.equals("sequence")) {
-          var args = n.getArguments();
-          for (int i = 0; i + 1 < args.size(); i++) {
-            if (isType(cu, args.get(i), CMD) && info(cu, args.get(i)).never) {
-              add(Level.MUST, "await", cu, args.get(i), "sequence 裡的這個命令永遠不會結束，後面的都不會執行",
-                  "加上 .withTimeout(...)，或改用協程：fork 持續動作，再 await 其他動作");
-            }
-          }
-        }
-        checkSuppliers(n, m);
-        checkBindingPlace(n, own, name);
-        checkCancelOnly(n, own, name);
-        return super.visitMethodInvocation(n, p);
-      }
-
-      void checkEarlyAlliance(MethodInvocationTree n) {
-        for (TreePath p = getCurrentPath().getParentPath(); p != null; p = p.getParentPath()) {
-          Tree leaf = p.getLeaf();
-          if (leaf instanceof LambdaExpressionTree) {
-            return;
-          }
-          if (leaf instanceof MethodTree mt) {
-            if (mt.getReturnType() == null) {
-              add(Level.ASK, "聯盟", cu, n,
-                  "在建構子裡讀 MatchState.getAlliance()，此時可能還沒連上 Driver Station，容易讀到空值",
-                  "改在 start() 或命令執行當下再呼叫 MatchState.getAlliance()");
-            }
-            return;
-          }
-          if (leaf instanceof ClassTree) {
-            add(Level.ASK, "聯盟", cu, n,
-                "在欄位初始化或 static 區塊讀 MatchState.getAlliance()，開機時尚未連上 Driver Station",
-                "改在 start() 或命令執行當下再呼叫 MatchState.getAlliance()");
-            return;
-          }
-        }
-      }
-
-      void checkScheduleInOpModeCtor(MethodInvocationTree n) {
-        Element cls = enclosingClass();
-        if (cls == null || !isType(cls.asType(), "org.wpilib.opmode.OpMode")) {
-          return;
-        }
-        for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
-          if (p.getLeaf() instanceof LambdaExpressionTree) {
-            return;
-          }
-          if (p.getLeaf() instanceof MethodTree mt) {
-            if (mt.getReturnType() == null) {
-              add(Level.MUST, "排程器", cu, n,
-                  "在 OpMode 建構子裡排程，Driver Station 選到模式時就會開始跑，那時機器人還沒啟用",
-                  "移到 start() 裡排程，並在 end() 呼叫 Scheduler.getDefault().cancel(...) 取消");
-            }
-            return;
-          }
-        }
-      }
-
-      /** 把搖桿的「當下數值」傳進命令，只會讀到一次。 */
-      void checkSuppliers(MethodInvocationTree n, Element m) {
-        if (!(m instanceof ExecutableElement ex) || !isType(ex.getReturnType(), CMD) || insideRepeating()) {
-          return;
-        }
-        for (int i = 0; i < n.getArguments().size() && i < ex.getParameters().size(); i++) {
-          if (!ex.getParameters().get(i).asType().getKind().isPrimitive()) {
-            continue;
-          }
-          var arg = n.getArguments().get(i);
-          var hit = new boolean[1];
-          new TreeScanner<Void, Void>() {
-            @Override
-            public Void visitMethodInvocation(MethodInvocationTree x, Void p) {
-              String o = owner(element(cu, x));
-              if (AXES.contains(methodName(x)) && (o.startsWith("org.wpilib.command3.button") || o.startsWith("org.wpilib.driverstation"))) {
-                hit[0] = true;
-              }
-              return super.visitMethodInvocation(x, p);
-            }
-          }.scan(arg, null);
-          if (hit[0]) {
-            add(Level.MUST, "搖桿", cu, arg, "搖桿數值只在建立命令時讀一次，之後推搖桿不會有反應",
-                "參數型別改成 DoubleSupplier，呼叫時寫 () -> " + arg + "，在命令裡每次用 getAsDouble() 讀");
-          }
-        }
-      }
-
-      boolean insideRepeating() {
-        for (TreePath p = getCurrentPath().getParentPath(); p != null; p = p.getParentPath()) {
-          if (p.getLeaf() instanceof LambdaExpressionTree) {
-            return true;
-          }
-        }
-        return false;
-      }
-
-      void checkBindingPlace(MethodInvocationTree n, String own, String name) {
-        boolean binding = own.equals(TRIG) && BINDERS.contains(name) || own.equals(MECH) && name.equals("setDefaultCommand");
-        if (!binding) {
-          return;
-        }
-        for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
-          if (p.getLeaf() instanceof MethodTree mt) {
-            String where = mt.getName().toString();
-            if (where.toLowerCase().endsWith("periodic")) {
-              add(Level.MUST, "綁定", cu, n, "在 " + where + "() 裡綁定，每 20 毫秒就會多綁一次",
-                  "按鍵綁定和預設指令寫在 OpMode 或 Robot 的建構子，只執行一次");
-            } else if (Set.of("teleopInit", "autonomousInit", "disabledInit", "start").contains(where)) {
-              add(Level.ASK, "綁定", cu, n, "在 " + where + "() 裡綁定，每次啟用都會重複綁一次",
-                  "移到建構子，只執行一次");
-            }
-            return;
-          }
-          if (p.getLeaf() instanceof LambdaExpressionTree) {
-            return;
-          }
-        }
-      }
-
-      /** 有寫 whenCanceled 收尾，但命令自然結束時沒有收尾，而且機構沒有會停的預設指令。 */
-      void checkCancelOnly(MethodInvocationTree n, String own, String name) {
-        if (!name.equals("whenCanceled") || n.getArguments().size() != 1) {
-          return;
-        }
-        MethodInvocationTree cur = n;
-        while (receiver(cur) instanceof MethodInvocationTree next && !Set.of("run", "executing").contains(methodName(cur))) {
-          cur = next;
-        }
-        if (!Set.of("run", "executing").contains(methodName(cur)) || cur.getArguments().isEmpty()
-            || !(cur.getArguments().get(0) instanceof LambdaExpressionTree l) || neverEnds(cu, l)) {
-          return;
-        }
-        String stop = lastCallName(n.getArguments().get(0));
-        if (stop == null || Set.of("println", "print", "printf", "log").contains(stop)) {
-          return;
-        }
-        long lastBlock = -1, lastStop = -1;
-        var sp = trees.getSourcePositions();
-        var pos = new long[] {lastBlock, lastStop};
-        new TreeScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree x, Void p) {
-            long at = sp.getStartPosition(cu, x);
-            if (receiver(x) != null && isType(cu, receiver(x), CORO)) {
-              pos[0] = Math.max(pos[0], at);
-            } else if (methodName(x).equals(stop)) {
-              pos[1] = Math.max(pos[1], at);
-            }
-            return super.visitMethodInvocation(x, p);
-          }
-        }.scan(l.getBody(), null);
-        if (pos[0] >= 0 && pos[1] < pos[0] && !(enclosingClass() != null && hasDefault.contains(enclosingClass()))) {
-          add(Level.MUST, "收尾", cu, n, "whenCanceled 只在被取消時執行。命令自然結束時不會執行 " + stop + "，馬達會繼續轉",
-              "在命令本體最後一行也呼叫 " + stop + "，兩邊都要有");
-        }
-      }
-
-      Element enclosingClass() {
-        for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
-          if (p.getLeaf() instanceof ClassTree) {
-            return trees.getElement(p);
-          }
-        }
-        return null;
-      }
-
-      static String lastCallName(ExpressionTree e) {
-        if (e instanceof MemberReferenceTree r) {
-          return r.getName().toString();
-        }
-        var hit = new String[1];
-        new TreeScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree x, Void p) {
-            hit[0] = methodName(x);
-            return super.visitMethodInvocation(x, p);
-          }
-        }.scan(e, null);
-        return hit[0];
-      }
-    }
-
-    final class DefaultCommandScanner extends TreePathScanner<Void, Void> {
-      final CompilationUnitTree cu;
-
-      DefaultCommandScanner(CompilationUnitTree cu) {
-        this.cu = cu;
-      }
-
-      @Override
-      public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-        if (methodName(n).equals("setDefaultCommand") && n.getArguments().size() == 1) {
-          Element target = null;
-          if (implicitThis(n)) {
-            for (TreePath q = getCurrentPath(); q != null && target == null; q = q.getParentPath()) {
-              if (q.getLeaf() instanceof ClassTree) {
-                target = trees.getElement(q);
-              }
-            }
-          } else if (trees.getTypeMirror(new TreePath(getCurrentPath(), receiver(n))) instanceof DeclaredType d) {
-            target = d.asElement();
-          }
-          if (target != null) {
-            boolean idle =
-                n.getArguments().get(0) instanceof MethodInvocationTree c
-                    && methodName(c).equals("idle")
-                    && owner(element(cu, c)).equals(MECH);
-            (idle ? idleDefault : hasDefault).add(target);
-          }
-        }
-        return super.visitMethodInvocation(n, p);
-      }
-    }
-
-    // ---- 整個專案層級
-
-    void checkPackage(CompilationUnitTree cu) {
-      Path src = project.root.resolve("src/main/java");
-      Path file = pathOf(cu.getSourceFile());
-      if (!Files.isDirectory(src) || !file.startsWith(src)) {
-        return;
-      }
-      Path parent = src.relativize(file).getParent();
-      String expected = parent == null ? "" : parent.toString().replace('\\', '/').replace('/', '.');
-      String actual = cu.getPackageName() == null ? "" : cu.getPackageName().toString();
-      if (!expected.equals(actual)) {
-        push(Level.MUST, "套件", file, 1, "第一行是 package " + (actual.isEmpty() ? "（沒寫）" : actual) + "，但檔案放在 " + expected,
-            "改成 package " + expected + ";，或把檔案移到對應資料夾");
-      }
-    }
-
-    void checkMechanisms() {
-      var calledPeriodic = new HashSet<Element>();
-      for (var cu : units) {
-        new TreePathScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-            if (methodName(n).equals("periodic") && n.getArguments().isEmpty()) {
-              Element e = element(cu, n);
-              if (e != null && e.getEnclosingElement() != null) {
-                calledPeriodic.add(e.getEnclosingElement());
-              }
-            }
-            return super.visitMethodInvocation(n, p);
-          }
-
-          @Override
-          public Void visitMemberReference(MemberReferenceTree n, Void p) {
-            if (n.getName().contentEquals("periodic")) {
-              Element e = trees.getElement(getCurrentPath());
-              if (e != null && e.getEnclosingElement() != null) {
-                calledPeriodic.add(e.getEnclosingElement());
-              }
-            }
-            return super.visitMemberReference(n, p);
-          }
-        }.scan(new TreePath(cu), null);
-      }
-      for (var e : classes.entrySet()) {
-        Element el = e.getKey();
-        ClassTree c = e.getValue();
-        var cu = classUnits.get(el);
-        if (el.getKind() == ElementKind.INTERFACE || el.getModifiers().contains(Modifier.ABSTRACT) || !isType(el.asType(), MECH)) {
-          continue;
-        }
-        boolean output = false;
-        for (var member : c.getMembers()) {
-          if (member instanceof VariableTree v) {
-            Element f = element(cu, v);
-            if (f != null && isType(f.asType(), "org.wpilib.system.Timer")) {
-              add(Level.TIP, "狀態機", cu, v, "機構裡放了 Timer，通常是 v2 的手寫計時",
-                  "等待時間用 coroutine.wait(...)，等待條件用 coroutine.waitUntil(..., 逾時)");
-            }
-          } else if (member instanceof MethodTree mt
-              && mt.getName().contentEquals("periodic")
-              && mt.getParameters().isEmpty()
-              && !calledPeriodic.contains(el)) {
-            add(Level.ASK, "V2", cu, mt,
-                c.getSimpleName() + " 寫了 periodic()，但 v3 的 Mechanism 沒有 periodic()，不會自動執行",
-                "把需要定期執行的程式搬到 Robot.robotPeriodic() 呼叫，或改成命令；確定已由外部呼叫時加 // v3ok: 原因");
-          }
-        }
-        var hit = new boolean[1];
-        new TreeScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree x, Void p) {
-            hit[0] |= receiver(x) != null && OUTPUT.contains(methodName(x));
-            return super.visitMethodInvocation(x, p);
-          }
-
-          @Override
-          public Void visitMemberReference(MemberReferenceTree x, Void p) {
-            hit[0] |= OUTPUT.contains(x.getName().toString());
-            return super.visitMemberReference(x, p);
-          }
-        }.scan(c, null);
-        output = hit[0];
-        boolean overridesIdle =
-            c.getMembers().stream()
-                .anyMatch(m -> m instanceof MethodTree t && t.getName().contentEquals("idle") && t.getParameters().isEmpty());
-        if (output && !hasDefaultInHierarchy(el) && !(idleDefault.contains(el) && overridesIdle)) {
-          add(Level.ASK, "預設指令", cu, c,
-              c.getSimpleName() + (idleDefault.contains(el) ? " 的預設指令是內建 idle()，它只占住機構，不會停馬達" : " 沒有設定預設指令，命令結束後馬達會停在最後的輸出"),
-              "寫一個 stop() 命令並在建構子 setDefaultCommand(stop());，重力機構改成維持位置。子機構由上層統一管理時，在 class 那行加 // v3ok: 原因");
-        }
-      }
-    }
-
-    boolean hasDefaultInHierarchy(Element el) {
-      for (Element t = el; t instanceof TypeElement te; ) {
-        if (hasDefault.contains(t)) {
-          return true;
-        }
-        t = te.getSuperclass() instanceof DeclaredType d ? d.asElement() : null;
-      }
-      return false;
-    }
-
-    void checkScheduler() {
-      var runs = new ArrayList<Map.Entry<CompilationUnitTree, Tree>>();
-      for (var cu : units) {
-        new TreePathScanner<Void, Void>() {
-          @Override
-          public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-            if (methodName(n).equals("run") && owner(element(cu, n)).equals("org.wpilib.command3.Scheduler")) {
-              runs.add(Map.entry(cu, n));
-            }
-            return super.visitMethodInvocation(n, p);
-          }
-
-          @Override
-          public Void visitMemberReference(MemberReferenceTree n, Void p) {
-            Element e = trees.getElement(getCurrentPath());
-            if (n.getName().contentEquals("run") && owner(e).equals("org.wpilib.command3.Scheduler")) {
-              runs.add(Map.entry(cu, n));
-            }
-            return super.visitMemberReference(n, p);
-          }
-        }.scan(new TreePath(cu), null);
-      }
-      for (int i = 1; i < runs.size(); i++) {
-        add(Level.MUST, "排程器", runs.get(i).getKey(), runs.get(i).getValue(), "Scheduler.run() 出現第 " + (i + 1) + " 次，所有命令每個週期會跑多次",
-            "整個專案只留 Robot.robotPeriodic() 裡的那一次");
-      }
-      if (runs.isEmpty()) {
-        for (var e : classes.entrySet()) {
-          if (isType(e.getKey().asType(), "org.wpilib.framework.RobotBase") && !e.getKey().getModifiers().contains(Modifier.ABSTRACT)) {
-            add(Level.MUST, "排程器", classUnits.get(e.getKey()), e.getValue(), "沒有呼叫 Scheduler.run()，所有命令和按鍵都不會動",
-                "在 robotPeriodic() 裡加 Scheduler.getDefault().run();");
-          }
-        }
-      }
-    }
-
-    record NewSite(CompilationUnitTree cu, TreePath path, NewClassTree node, String where) {}
-
-    void checkDuplicates() {
-      var sites = new HashMap<String, List<NewSite>>();
-      for (var cu : units) {
-        new TreePathScanner<Void, Void>() {
-          @Override
-          public Void visitNewClass(NewClassTree n, Void p) {
-            TypeMirror t = trees.getTypeMirror(getCurrentPath());
-            if (n.getClassBody() == null && isType(t, MECH) && !usesLocalOrParam(cu, n.getArguments())) {
-              String key = t + n.getArguments().toString();
-              String here = pathOf(cu.getSourceFile()).getFileName() + " 第 " + cu.getLineMap().getLineNumber(trees.getSourcePositions().getStartPosition(cu, n)) + " 行";
-              var list = sites.computeIfAbsent(key, k -> new ArrayList<>());
-              var curPath = getCurrentPath();
-              for (var prev : list) {
-                if (prev.cu != cu || !mutuallyExclusive(prev.path, curPath)) {
-                  add(Level.MUST, "重複建立", cu, n, "同一個機構建立了兩次（另一個在 " + prev.where + "），CAN ID 會衝突，而且兩個物件不會互斥",
-                      "只在 Robot 裡 new 一次，其他地方從 robot 物件取用");
-                  break;
-                }
-              }
-              list.add(new NewSite(cu, curPath, n, here));
-            }
-            return super.visitNewClass(n, p);
-          }
-        }.scan(new TreePath(cu), null);
-      }
-    }
-
-    boolean usesLocalOrParam(CompilationUnitTree cu, List<? extends ExpressionTree> args) {
-      var hit = new boolean[1];
-      for (var a : args) {
-        new TreeScanner<Void, Void>() {
-          @Override
-          public Void visitIdentifier(IdentifierTree id, Void p) {
-            Element e = element(cu, id);
-            if (e != null && (e.getKind() == ElementKind.LOCAL_VARIABLE || e.getKind() == ElementKind.PARAMETER)) {
-              hit[0] = true;
-            }
-            return super.visitIdentifier(id, p);
-          }
-        }.scan(a, null);
-      }
-      return hit[0];
-    }
-
-    static boolean mutuallyExclusive(TreePath a, TreePath b) {
-      List<Tree> pa = pathList(a), pb = pathList(b);
-      int common = 0;
-      while (common < pa.size() && common < pb.size() && pa.get(common) == pb.get(common)) {
-        common++;
-      }
-      if (common == 0 || common >= pa.size() || common >= pb.size()) {
-        return false;
-      }
-      Tree lca = pa.get(common - 1);
-      Tree ca = pa.get(common), cb = pb.get(common);
-      if (lca instanceof IfTree it) {
-        return (ca == it.getThenStatement() && cb == it.getElseStatement())
-            || (cb == it.getThenStatement() && ca == it.getElseStatement());
-      }
-      if (lca instanceof ConditionalExpressionTree ct) {
-        return (ca == ct.getTrueExpression() && cb == ct.getFalseExpression())
-            || (cb == ct.getTrueExpression() && ca == ct.getFalseExpression());
-      }
-      if (lca instanceof SwitchTree sw && ca instanceof CaseTree caseA && cb instanceof CaseTree caseB && caseA != caseB) {
-        int ia = sw.getCases().indexOf(caseA);
-        int ib = sw.getCases().indexOf(caseB);
-        if (ia >= 0 && ib >= 0) {
-          int lo = Math.min(ia, ib), hi = Math.max(ia, ib);
-          for (int i = lo; i < hi; i++) {
-            CaseTree c = sw.getCases().get(i);
-            if (c.getStatements() == null) {
-              return true; // arrow case 絕不會 fall-through
-            }
-            var stmts = c.getStatements();
-            if (!stmts.isEmpty()) {
-              StatementTree last = stmts.get(stmts.size() - 1);
-              if (last instanceof BreakTree || last instanceof ReturnTree || last instanceof ThrowTree) {
-                return true;
-              }
-            }
-          }
-        }
-      }
-      return false;
-    }
-
-    static List<Tree> pathList(TreePath p) {
-      var list = new ArrayList<Tree>();
-      for (TreePath cur = p; cur != null; cur = cur.getParentPath()) {
-        list.add(cur.getLeaf());
-      }
-      Collections.reverse(list);
-      return list;
-    }
-
-    void checkOpModes() {
-      for (var e : classes.entrySet()) {
-        Element el = e.getKey();
-        if (!isType(el.asType(), "org.wpilib.opmode.OpMode")) {
-          continue;
-        }
-        var cu = classUnits.get(el);
-        ClassTree c = e.getValue();
-        boolean managesUnbind = unbinds(el);
-        boolean definesUnbind = c.toString().contains("unbind");
-
-        if (managesUnbind && !definesUnbind) {
-          for (var m : c.getMembers()) {
-            if (m instanceof MethodTree mt
-                && mt.getName().contentEquals("close")
-                && mt.getParameters().isEmpty()
-                && mt.getBody() != null
-                && !mt.getBody().toString().contains("super.close()")) {
-              add(Level.ASK, "重複綁定", cu, mt,
-                  "覆寫了 close() 卻沒有呼叫 super.close()，離開模式時按鍵綁定和預設指令不會解除",
-                  "在 close() 裡加上 super.close();");
-            }
-          }
-        }
-
-        for (var m : c.getMembers()) {
-          if (!(m instanceof MethodTree mt) || mt.getBody() == null) {
-            continue;
-          }
-          String mName = mt.getName().toString();
-          if (mName.toLowerCase().endsWith("periodic")
-              || Set.of("teleopInit", "autonomousInit", "disabledInit", "start").contains(mName)) {
-            continue; // 已由 checkBindingPlace 回報
-          }
-          if (!managesUnbind) {
-            var hit = new Tree[1];
-            new TreeScanner<Void, Void>() {
-              @Override
-              public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-                return isCoroutineLambda(cu, n) ? null : super.visitLambdaExpression(n, p);
-              }
-
-              @Override
-              public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-                if (hit[0] == null && BINDERS.contains(methodName(n)) && owner(element(cu, n)).equals(TRIG)) {
-                  hit[0] = n;
-                }
-                return super.visitMethodInvocation(n, p);
-              }
-            }.scan(mt.getBody(), null);
-            if (hit[0] != null) {
-              add(Level.ASK, "重複綁定", cu, hit[0],
-                  "Alpha 7 停用再啟用同一個模式時，舊綁定不會消失：一個按鍵會觸發兩次，toggle 會關不掉馬達",
-                  "改成繼承 CommandOpMode（見 .frc-v3/templates），綁定寫成 on(按鍵).onTrue(...)");
-            }
-          } else if (!definesUnbind) {
-            var registeredVars = collectOnRegisteredVars(cu, mt.getBody());
-            new TreeScanner<Void, Void>() {
-              @Override
-              public Void visitLambdaExpression(LambdaExpressionTree n, Void p) {
-                return isCoroutineLambda(cu, n) ? null : super.visitLambdaExpression(n, p);
-              }
-
-              @Override
-              public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-                String mn = methodName(n);
-                String own = owner(element(cu, n));
-                if (BINDERS.contains(mn)
-                    && own.equals(TRIG)
-                    && !registeredByOn(cu, receiver(n), registeredVars)) {
-                  add(Level.ASK, "重複綁定", cu, n,
-                      "這個按鍵綁定沒有經過 on(...) 登記（或把 debounce／and 寫在 on(...) 外面），停用再啟用時不會解除",
-                      "把最終的 Trigger 包進 on(...)，例如 on(按鍵)." + mn + "(...)；蓄意全域綁定請加 // v3ok: 原因");
-                }
-                if (mn.equals("setDefaultCommand") && own.equals(MECH) && !implicitThis(n)) {
-                  add(Level.ASK, "預設指令", cu, n,
-                      "在 OpMode 裡直接呼叫機構的 setDefaultCommand()，切換到其他模式時不會還原原本的預設指令",
-                      "改用 CommandOpMode 提供的 setDefaultCommand(機構, 命令)，關閉模式時會自動還原");
-                }
-                return super.visitMethodInvocation(n, p);
-              }
-            }.scan(mt.getBody(), null);
-          }
-        }
-      }
-    }
-
-    boolean isCoroutineLambda(CompilationUnitTree cu, LambdaExpressionTree l) {
-      for (var v : l.getParameters()) {
-        Element e = element(cu, v);
-        if (e != null && isType(e.asType(), CORO)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    Set<Element> collectOnRegisteredVars(CompilationUnitTree cu, BlockTree body) {
-      var vars = new HashSet<Element>();
-      new TreeScanner<Void, Void>() {
-        @Override
-        public Void visitMethodInvocation(MethodInvocationTree n, Void p) {
-          if (methodName(n).equals("on") && implicitThis(n) && n.getArguments().size() == 1) {
-            Element e = element(cu, n.getArguments().get(0));
-            if (e != null) {
-              vars.add(e);
-            }
-          }
-          return super.visitMethodInvocation(n, p);
-        }
-      }.scan(body, null);
-      return vars;
-    }
-
-    boolean registeredByOn(CompilationUnitTree cu, ExpressionTree expr, Set<Element> registeredVars) {
-      while (expr instanceof ParenthesizedTree p) {
-        expr = p.getExpression();
-      }
-      if (expr instanceof MethodInvocationTree m) {
-        String name = methodName(m);
-        if (name.equals("on") && implicitThis(m)) {
-          return true;
-        }
-        if (BINDERS.contains(name)) {
-          return registeredByOn(cu, receiver(m), registeredVars);
-        }
-        return false;
-      }
-      if (expr instanceof IdentifierTree || expr instanceof MemberSelectTree) {
-        Element el = element(cu, expr);
-        if (el != null && registeredVars.contains(el)) {
-          return true;
-        }
-        if (el != null && (el.getKind() == ElementKind.LOCAL_VARIABLE || el.getKind() == ElementKind.FIELD)) {
-          TreePath p = trees.getPath(el);
-          if (p != null && p.getLeaf() instanceof VariableTree v && v.getInitializer() != null) {
-            return registeredByOn(p.getCompilationUnit(), v.getInitializer(), registeredVars);
-          }
-        }
-      }
-      return false;
-    }
-
-    boolean unbinds(Element type) {
-      for (Element t = type; t instanceof TypeElement te && te.getSuperclass() != null; ) {
-        ClassTree c = classes.get(t);
-        if (c != null && c.toString().contains("unbind")) {
-          return true;
-        }
-        t = te.getSuperclass() instanceof DeclaredType d ? d.asElement() : null;
-        if (t == null) {
-          return false;
-        }
-      }
-      return false;
-    }
-  }
-
   // ------------------------------------------------------------------ 報告
 
   int report(int count) {
+    long hidden = findings.stream().filter(f -> f.level == Level.MUST && !shownFile(f.file)).count();
+    findings.removeIf(f -> !shownFile(f.file));
     findings.sort(Comparator.comparing((Finding f) -> f.level).thenComparing(f -> f.file.toString()).thenComparing(f -> f.line));
-    OUT.println("FRC Commands v3 檢查（WPILib 2027.0.0-alpha-7，JDK " + Runtime.version().feature() + "），共 " + count + " 個 Java 檔");
+    OUT.println("FRC Commands v3 檢查 " + kitVersion(project.home) + "（比對 WPILib " + project.version + "，JDK " + Runtime.version().feature() + "），共 " + count + " 個 Java 檔");
     if (!project.vendorNotes.isEmpty()) {
-      OUT.println("廠商函式庫：" + String.join("、", project.vendorNotes));
+      OUT.println("函式庫：" + String.join("、", project.vendorNotes));
     }
     // 同一個檔案的同一個問題合併成一項
     var groups = new LinkedHashMap<List<Object>, List<Long>>();
@@ -2410,19 +1163,43 @@ public final class V3Check {
       OUT.println("  問題：" + f.problem);
       OUT.println("  改法：" + f.fix);
     }
+    if (!waived.isEmpty()) {
+      OUT.println("\n🔕 已豁免（有人寫了 v3ok，請確認理由成立）");
+      waived.forEach(w -> OUT.println("- " + w));
+    }
     if (!thirdPartyMissing.isEmpty()) {
+      project.gaps.put("找不到廠商函式庫：" + String.join("、", thirdPartyMissing)
+              + "。用到它們的程式沒有檢查" + (skipped.isEmpty() ? "" : "，共 " + skipped.size() + " 處"),
+          "先執行一次 gradlew build 讓電腦下載，或把 JAR 放進 .frc-v3/lib/vendor。不要為了消除這些訊息去改程式");
+    }
+    if (!only.isEmpty()) {
+      project.gaps.put("只列出 " + String.join("、", only) + "，其他檔案還有 " + hidden + " 個必改沒有列出", "全部改完後，不加 --only 再執行一次");
+    }
+    if (!project.gaps.isEmpty()) {
       OUT.println("\n" + Level.SKIP.label);
-      OUT.println("- 找不到這些廠商函式庫，相關程式沒有檢查：" + String.join("、", thirdPartyMissing) + "（略過 " + skippedErrors + " 個連鎖錯誤）");
-      OUT.println("  補救：先執行一次 gradlew build 讓 Gradle 下載，或把 JAR 放進 .frc-v3/lib/vendor");
+      project.gaps.forEach((what, how) -> {
+        OUT.println("- " + what);
+        OUT.println("  補救：" + how);
+      });
+      skipped.entrySet().stream().filter(e -> only.isEmpty() || only.stream().anyMatch(e.getKey()::contains)).limit(12)
+          .forEach(e -> OUT.println("  · " + e.getKey() + "　" + e.getValue()));
+      if (skipped.size() > 12) {
+        OUT.println("  · 另外還有 " + (skipped.size() - 12) + " 處");
+      }
     }
     long must = findings.stream().filter(f -> f.level == Level.MUST).count();
     long ask = findings.stream().filter(f -> f.level == Level.ASK).count();
     long tip = findings.stream().filter(f -> f.level == Level.TIP).count();
-    OUT.println("\n結論：必改 " + must + "、請確認 " + ask + "、提醒 " + tip
-            + (thirdPartyMissing.isEmpty() ? "" : "，廠商部分未驗證"));
-    OUT.println(must > 0
-            ? "先修「必改」，每次只改出錯的那幾行，改完再執行一次。"
-            : "這代表語法和已知的 v3 陷阱沒有問題。還沒驗證的：Gradle 正式建置、模擬、實機。");
-    return must > 0 ? 1 : 0;
+    OUT.println("\n結論：必改 " + must + "、請確認 " + ask + "、提醒 " + tip + "、沒檢查到 " + project.gaps.size() + "、已豁免 " + waived.size());
+    if (must > 0) {
+      OUT.println("先修「必改」，每次只改出錯的那幾行，改完再執行一次。");
+      return 1;
+    }
+    if (!project.gaps.isEmpty()) {
+      OUT.println("還不能算通過：上面「沒檢查到」的部分要先補救。");
+      return 2;
+    }
+    OUT.println((ask > 0 ? "沒有必改，但每一項「請確認」都要看過：修正，或寫 // v3ok:[規則] 理由。" : "編譯和已知的 v3 陷阱都檢查過了。") + "還沒驗證的：Gradle 正式建置、模擬、實機。");
+    return 0;
   }
 }

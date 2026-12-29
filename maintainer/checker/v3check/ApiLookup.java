@@ -11,17 +11,17 @@ import javax.tools.*;
 /**
  * 官方與廠商 API 即時查詢工具（對應 {@code check api 類別名稱 [方法關鍵字]}）。
  *
- * <p>檔案用途：直接從 Alpha 7 官方 API JAR 與專案已載入的廠商 JAR 讀取真實的建構子、列舉常數與公開方法簽名，
+ * <p>檔案用途：直接從官方 API JAR 與專案已載入的廠商 JAR 讀取真實的建構子、列舉常數與公開方法簽名，
  * 讓隊員與 AI 在不確定方法名稱或參數型別時可以直接查證，不要靠記憶猜測。
  */
 final class ApiLookup {
-  final V3Check.Project project;
+  final Project project;
 
-  ApiLookup(V3Check.Project project) {
+  ApiLookup(Project project) {
     this.project = project;
   }
 
-  static JavacTask task(V3Check.Project project) {
+  static JavacTask task(Project project) {
     var c = ToolProvider.getSystemJavaCompiler();
     return (JavacTask)
         c.getTask(Writer.nullWriter(), null, d -> {}, List.of("-proc:none", "-parameters", "-classpath", project.classpath()),
@@ -31,7 +31,7 @@ final class ApiLookup {
   int run(List<String> args) throws Exception {
     if (args.isEmpty()) {
       V3Check.OUT.println("用法：check api 類別名稱 [方法關鍵字]，例如 check api CommandGamepad trigger");
-      return 2;
+      return 3;
     }
     var names = Names.load(project);
     String want = args.get(0);
@@ -42,7 +42,7 @@ final class ApiLookup {
       String how = names.v2Class(simple);
       V3Check.OUT.println(want + " 是 Commands v2 的類別，禁止使用。");
       V3Check.OUT.println("v3 做法：" + (how == null ? "先用 check api Command、check api Mechanism、check api Coroutine 查對應方法" : how));
-      return 2;
+      return 1;
     }
     types = v3Types;
     if (types.isEmpty()) {
@@ -52,7 +52,7 @@ final class ApiLookup {
         V3Check.OUT.println("import static org.wpilib.units.Units." + simple + ";\n  用法：" + simple + ".of(數字)，取出數值用 .in(" + simple + ")");
         return 0;
       }
-      V3Check.OUT.println("Alpha 7 沒有叫做 " + want + " 的類別。");
+      V3Check.OUT.println("WPILib " + project.version + " 和已載入的廠商函式庫沒有叫做 " + want + " 的類別。");
       String v2 = names.v2Class(simple);
       if (v2 != null) {
         V3Check.OUT.println("這是舊寫法，改用：" + v2);
@@ -69,7 +69,7 @@ final class ApiLookup {
         var e = t.getElements().getTypeElement(core);
         members(t, e).stream().filter(m -> Names.bare(m).equalsIgnoreCase(simple)).forEach(m -> V3Check.OUT.println("方法在 " + core + "：" + m));
       }
-      return 2;
+      return 1;
     }
     var t = task(project);
     t.analyze();
@@ -88,6 +88,11 @@ final class ApiLookup {
         }
       }
       String key = args.size() > 1 ? args.get(1).toLowerCase() : "";
+      for (Element f : t.getElements().getAllMembers(e)) {
+        if (f.getKind() == ElementKind.FIELD && f.getModifiers().contains(Modifier.PUBLIC) && f.getSimpleName().toString().toLowerCase().contains(key)) {
+          V3Check.OUT.println("  欄位 " + (f.getModifiers().contains(Modifier.STATIC) ? "static " : "") + V3Check.simplify(f.asType().toString()) + " " + f.getSimpleName());
+        }
+      }
       members(t, e).stream().filter(m -> Names.bare(m).toLowerCase().contains(key)).filter(m -> !m.contains("EventLoop loop")).forEach(m -> V3Check.OUT.println("  " + m));
     }
     return 0;

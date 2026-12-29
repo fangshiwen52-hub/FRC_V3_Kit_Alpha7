@@ -1,12 +1,10 @@
-"""FRC Commands v3 檢查器自動化回歸題庫（76 題錯誤題＋30 題正確題）。
+"""FRC Commands v3 檢查器自動化回歸題庫。
 
 檔案用途：
 - 驗證檢查器能否正確抓出每種已知錯誤（BAD），且對合法的 v3 寫法零誤報（GOOD）。
-- 支援多執行緒平行執行；AI 出現新錯誤時，先在這裡新增一題確認漏檢，再修改 V3Check.java。
-用法：python maintainer/cases.py
+- AI 出現新錯誤時，先在這裡新增一題確認漏檢，再修改 V3Check.java。
+用法：python maintainer/cases.py [版本 ...]（省略時，工具包內附的每個版本都跑）
 """
-from concurrent.futures import ThreadPoolExecutor
-import os
 import pathlib
 import re
 import shutil
@@ -19,10 +17,20 @@ from jdk import tool
 HERE = pathlib.Path(__file__).parent
 JAR = HERE.parent / "project/.frc-v3/v3check.jar"
 JAVA = tool("java")
+EXTRA = []  # 額外傳給檢查器的參數
 M = "import org.wpilib.command3.*;import org.wpilib.command3.button.*;import org.wpilib.system.Timer;import static org.wpilib.units.Units.*;import java.util.function.*;\n"
 B = "class X implements Mechanism { double o; void setVoltage(double v){o=v;} void stop(){o=0;} boolean done(){return o>9;} X(){} Command halt(){return runRepeatedly(this::stop).withPriority(Command.LOWEST_PRIORITY).named(\"halt\");}\n"
-OP_BASE = "abstract class CommandOpMode implements org.wpilib.opmode.OpMode { java.util.List<Trigger> ts = new java.util.ArrayList<>(); protected Trigger on(Trigger t){ ts.add(t); return t; } @Override public void close(){ ts.forEach(Trigger::unbind); ts.clear(); } }\n"
+OP_OLD = "abstract class CommandOpMode implements org.wpilib.opmode.OpMode { java.util.List<Trigger> ts = new java.util.ArrayList<>(); protected Trigger on(Trigger t){ ts.add(t); return t; } @Override public void close(){ ts.forEach(Trigger::unbind); ts.clear(); } }\n"
+_t = (HERE.parent / "project/.frc-v3/templates/first/robot/opmodes/CommandOpMode.java").read_text(encoding="utf-8")
+OP_BASE = re.sub(r"(?m)^(package|import) .*\n", "", _t).replace("public abstract class", "abstract class")
+MO = M + "import org.wpilib.event.EventLoop;import org.wpilib.driverstation.RobotState;import org.wpilib.opmode.OpMode;import java.util.ArrayList;import java.util.List;\n"
+SPARK = "com.revrobotics.spark.SparkMax"
+PWM = "org.wpilib.drivers.motor.PWMSparkMax"
 def mech(body): return M + B + body + "\n}"
+def opm(body): return MO + B + "\n}\n" + OP_BASE + body
+def motor(body):
+    """真的有馬達、也有會停的預設指令的機構。"""
+    return mech(body).replace("double o;", "double o; " + PWM + " m;").replace("o=v;", "m.setVoltage(v);").replace("o=0;", "m.setThrottle(0);").replace("X(){}", "X(){ setDefaultCommand(halt()); }")
 
 BAD = [
  # --- v2 污染
@@ -36,7 +44,7 @@ BAD = [
  ("v2 finallyDo", "找不到", "whenCanceled", mech("Object c(){ return run(co -> stop()).finallyDo(() -> stop()).named(\"x\"); }")),
  ("v2 command.schedule()", "找不到", "Scheduler.getDefault().schedule", mech("void c(){ halt().schedule(); }")),
  ("v2 withName", "找不到", "named", mech("Object c(){ return run(co -> stop()).withName(\"x\"); }")),
- ("v2 Mechanism 裡寫 periodic()", "V2", "不會自動執行", mech("public void periodic() { o++; }")),
+ ("v2 Mechanism 裡寫 periodic()", "週期", "不會自動執行", mech("public void periodic() { o++; }")),
  ("2026 geometry 匯入", "V2", "import org.wpilib.math.geometry.Rotation2d;", "import edu.wpi.first.math.geometry.Rotation2d;\nclass X { Rotation2d r; }"),
  ("2026 SmartDashboard", "V2", "Telemetry.log", "import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;\nclass X { void a(){ SmartDashboard.putNumber(\"a\",1); } }"),
  # --- 團隊 12/24 實際錯誤
@@ -92,10 +100,10 @@ BAD = [
  ("同一機構建立兩次", "重複建立", "只在 Robot", M + "class X implements Mechanism {} class Y { X a = new X();\n X b = new X(); }"),
  ("OpMode 直接綁定", "重複綁定", "CommandOpMode", mech("") + "\nclass T implements org.wpilib.opmode.OpMode { T(CommandGamepad g, X x){ g.faceDown().toggleOnTrue(x.halt()); } }"),
  ("OpMode 在輔助方法直接綁定", "重複綁定", "CommandOpMode", mech("") + "\nclass T implements org.wpilib.opmode.OpMode { T(CommandGamepad g, X x){ bind(g, x); } void bind(CommandGamepad g, X x){ g.faceDown().onTrue(x.halt()); } }"),
- ("CommandOpMode 忘記包 on(...)", "重複綁定", "on(", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(CommandGamepad g, X x){ g.faceDown().onTrue(x.halt()); } }"),
- ("CommandOpMode 把 debounce 寫在 on 外面", "重複綁定", "on(", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown()).debounce(Seconds.of(0.2)).onTrue(x.halt()); } }"),
- ("CommandOpMode 覆寫 close 沒呼叫 super.close", "重複綁定", "super.close()", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown()).onTrue(x.halt()); } @Override public void close(){} }"),
- ("CommandOpMode 直接呼叫機構 setDefaultCommand", "預設指令", "CommandOpMode", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(X x){ x.setDefaultCommand(x.halt()); } }"),
+ ("CommandOpMode 忘記包 on(...)", "重複綁定", "on(", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ g.faceDown().onTrue(x.halt()); } }")),
+ ("Alpha 7 把組合條件放進 on(...)，換模式後失效", "按鍵失效", "on(g.faceDown()).debounce", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown().debounce(Seconds.of(0.2))).onTrue(x.halt()); } }")),
+ ("CommandOpMode 覆寫 close 沒呼叫 super.close", "重複綁定", "super.close()", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown()).onTrue(x.halt()); } @Override public void close(){} }")),
+ ("CommandOpMode 直接呼叫機構 setDefaultCommand", "預設指令", "CommandOpMode", opm("class T extends CommandOpMode { T(X x){ x.setDefaultCommand(x.halt()); } }")),
  ("SuppressWarnings all 繞過檢查", "官方檢查", "移除", mech("@SuppressWarnings(\"all\") Command c(){ return run(co -> stop()).named(\"x\"); }")),
  ("SuppressWarnings WPILib 繞過檢查", "官方檢查", "移除", mech("@SuppressWarnings(\"WPILib.CoroutineYieldInLoop\") Command c(){ return run(co -> stop()).named(\"x\"); }")),
  ("continue outer 跳過外層 yield", "迴圈", "yield", mech("Command c(){ return run(co -> { outer: while(!done()) { while(!done()) { if (o > 5) continue outer; co.yield(); } } }).named(\"x\"); }")),
@@ -105,6 +113,42 @@ BAD = [
  ("2026 ChassisSpeeds 改名", "V2", "ChassisVelocities", "import edu.wpi.first.math.kinematics.ChassisSpeeds;\nclass X { ChassisSpeeds s; }"),
  ("driverstation.Gamepad 誤當 CommandGamepad 呼叫 leftBumper()", "參數", "CommandGamepad", M + "import org.wpilib.driverstation.Gamepad;\nclass X { Gamepad g; Object f(){ return g.leftBumper(); } }"),
  ("driverstation.Gamepad 呼叫 a()", "找不到", "CommandGamepad", M + "import org.wpilib.driverstation.Gamepad;\nclass X { Gamepad g; Object f(){ return g.a(); } }"),
+ # --- 12/29 聯合審查與加強
+ ("不寫 import，直接用 2026 完整名稱", "V2", "org.wpilib.system.Timer", "class X { void a(){ edu.wpi.first.wpilibj.Timer.delay(1); } }"),
+ ("不寫 import，直接用 command2 完整名稱", "V2", "implements Mechanism", "class X extends org.wpilib.command2.SubsystemBase {}"),
+ ("command2 萬用匯入", "V2", "移除這行", "import org.wpilib.command2.*;\nclass X {}"),
+ ("漏寫 return（同檔另有錯誤）", "編譯", "修正這一行", "import org.wpilib.nothing.Foo;\nclass X { int a(){ } }"),
+ ("runRepeatedly 裡忙等", "卡住", "waitUntil", mech("Command c(){ return runRepeatedly(() -> { while (!done()) {} }).named(\"x\"); }")),
+ ("輔助方法裡忙等", "卡住", "waitUntil", mech("void waitDone(){ while (!done()) { setVoltage(3); } } Command c(){ return run(co -> { waitDone(); stop(); }).named(\"x\"); }")),
+ ("用變數接感測器值的忙等", "卡住", "waitUntil", mech("void waitDone(){ boolean d; do { d = done(); } while (!d); }")),
+ ("看時鐘忙等", "卡住", "waitUntil", mech("void pause(){ double t = Timer.getTimestamp() + 1; while (Timer.getTimestamp() < t) {} }")),
+ ("for 有更新式但條件跟它無關", "迴圈", "yield", mech("Command c(){ return run(co -> { for (int i = 0; !done(); i++) { setVoltage(i); } stop(); }).named(\"x\"); }")),
+ ("交給不會讓出的輔助方法", "迴圈", "yield", mech("void log(Coroutine co){ o++; } Command c(){ return run(co -> { do { log(co); } while (!done()); }).named(\"x\"); }")),
+ ("協程裡把搖桿死數值傳進持續命令", "搖桿", "DoubleSupplier", mech("Command drive(double v){ return runRepeatedly(() -> setVoltage(v)).named(\"d\"); }\n static Command c(X x, CommandGamepad g){ return Command.noRequirements(co -> { co.await(x.drive(-g.getLeftY())); }).named(\"x\"); }")),
+ ("搖桿值先存變數", "搖桿", "DoubleSupplier", mech("Command drive(double v){ return runRepeatedly(() -> setVoltage(v)).named(\"d\"); }\n void bind(CommandGamepad g){ double y = -g.getLeftY(); setDefaultCommand(drive(y)); }")),
+ ("搖桿值先存變數再給 lambda", "搖桿", "lambda", mech("Command drive(CommandGamepad g){ double y = -g.getLeftY(); return runRepeatedly(() -> setVoltage(y)).named(\"d\"); }")),
+ ("經過包裝類別共用 CAN ID", "重複編號", "核對", M + "class Mo { Mo(org.wpilib.hardware.bus.CANPort p, int id){ new " + SPARK + "(p, id, null); } }\nclass Y { Mo a = new Mo(org.wpilib.hardware.bus.CANPort.CAN_S0, 4); Mo b = new Mo(org.wpilib.hardware.bus.CANPort.CAN_S0, 4); }"),
+ ("常數寫成一樣的 PWM 腳位", "重複編號", "核對", M + "class Y { static final int L = 3, R = 3; " + PWM + " a = new " + PWM + "(L); " + PWM + " b = new " + PWM + "(R); }"),
+ ("建構子才指定的命令欄位永不結束", "await", "fork", mech("final Command k; X(int q){ k = halt(); } Command c(){ return Command.noRequirements(co -> { co.await(k); o++; }).named(\"x\"); }").replace("X(){}", "")),
+ ("方法參考當命令本體，永不結束", "await", "fork", mech("void body(Coroutine co){ while (true) { co.yield(); } } Command b(){ return run(this::body).named(\"b\"); } Command c(){ return Command.noRequirements(co -> { co.await(b()); o++; }).named(\"x\"); }")),
+ ("區域變數 fork 後立刻搶同機構", "搶機構", "waitUntil", mech("Command once(){ return run(co -> stop()).named(\"o\"); }\n static Command c(X x){ var a = x.halt(); var b = x.once(); return Command.noRequirements(co -> { co.fork(a);\n co.await(b); }).named(\"x\"); }")),
+ ("fork 後又搶流程裡的機構", "搶機構", "取消", mech("static Command flow(X x){ return Command.noRequirements(co -> { co.await(x.halt()); }).named(\"f\"); }\n static Command c(X x){ return Command.noRequirements(co -> { co.fork(x.halt());\n co.await(flow(x)); }).named(\"x\"); }")),
+ ("別名指向同一機構", "搶機構", "例外", mech("Command once(){ return run(co -> stop()).named(\"o\"); }") + "\nclass R { X fly = new X(); Command c(){ var f = fly; return Command.noRequirements(co -> { co.awaitAll(fly.once(), f.halt()); }).named(\"x\"); } }"),
+ ("parallel 同機構", "搶機構", "例外", mech("Command c(){ return Command.parallel(halt(), idle()).named(\"x\"); }")),
+ ("awaitAny(List.of) 同機構", "搶機構", "例外", mech("static Command c(X x){ return Command.noRequirements(co -> { co.awaitAny(java.util.List.of(x.halt(), x.idle())); }).named(\"x\"); }")),
+ ("機構方法用 noRequirements 直接輸出", "沒占用", "run(...)", motor("Command c(){ return Command.noRequirements(co -> { setVoltage(5); co.wait(Seconds.of(1)); stop(); }).named(\"x\"); }")),
+ ("流程直接操作機構", "沒占用", "await", motor("static Command c(X x){ return Command.noRequirements(co -> { x.setVoltage(5); co.wait(Seconds.of(1)); x.stop(); }).named(\"x\"); }")),
+ ("預設指令沒有占用機構", "預設指令", "例外", mech("X(int q){ setDefaultCommand(Command.noRequirements(co -> co.park()).named(\"p\")); }")),
+ ("預設指令是別的機構的命令", "預設指令", "例外", mech("") + "\nclass R { X a = new X(); X b = new X(){}; R(){ a.setDefaultCommand(b.halt()); } }"),
+ ("預設指令會讓馬達轉", "預設指令", "一直動", mech("X(int q){ setDefaultCommand(runRepeatedly(() -> setVoltage(4)).named(\"d\")); }")),
+ ("同一按鍵綁兩個同機構命令", "搶機構", "onFalse", mech("Command spin(){ return runRepeatedly(() -> setVoltage(4)).named(\"s\"); }") + "\nclass T { T(CommandGamepad g, X x){ g.faceDown().whileTrue(x.spin()); g.faceDown().whileTrue(x.halt()); } }"),
+ ("中途 return 沒停馬達", "收尾", "return 前", mech("Command c(){ return run(co -> { setVoltage(5); if (co.waitUntil(this::done, Seconds.of(1)).timedOut()) { return; } stop(); }).whenCanceled(this::stop).named(\"x\"); }")),
+ ("whenCanceled 反而啟動馬達", "收尾", "停止", mech("Command c(){ return run(co -> { setVoltage(5); co.park(); }).whenCanceled(() -> setVoltage(5)).named(\"x\"); }")),
+ ("註解寫 unbind 不能關掉綁定檢查", "重複綁定", "CommandOpMode", mech("") + "\nclass T implements org.wpilib.opmode.OpMode { String unbind = \"unbind\"; /* unbind */ T(CommandGamepad g, X x){ g.faceDown().onTrue(x.halt()); } }"),
+ ("舊版 CommandOpMode 沒擋停用", "停用", "新的 CommandOpMode", mech("") + "\n" + OP_OLD + "class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown()).onTrue(x.halt()); } }"),
+ ("登記了卻綁在原本的按鍵上", "重複綁定", "on(按鍵)", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ Trigger t = g.faceDown(); on(t); t.onTrue(x.halt()); } }")),
+ ("停用後目標殘留", "停用", "followWhileDisabled", M + "interface Mo { void setPosition(double p); }\nclass X implements Mechanism { Mo m; double target = 0; X(){ setDefaultCommand(hold()); } Command hold(){ return runRepeatedly(() -> m.setPosition(target)).named(\"h\"); } Command to(double p){ return run(co -> { target = p; co.wait(Seconds.of(1)); }).named(\"t\"); } }"),
+ ("必改不能用沒寫規則名的 v3ok 蓋掉", "迴圈", "豁免無效", mech("Command c(){ return run(co -> {\n // v3ok: 我確定沒問題\n do { o++; } while(!done());\n }).named(\"x\"); }")),
 ]
 
 GOOD = [
@@ -117,7 +161,7 @@ GOOD = [
  ("while(co.yield())", mech("Command c(){ return run(co -> { while(co.yield()) { setVoltage(1); } }).named(\"x\"); }")),
  ("coroutine 交給輔助方法", mech("void step(Coroutine co){ co.yield(); } Command c(){ return run(co -> { do { step(co); } while(!done()); }).named(\"x\"); }")),
  ("await 有逾時的持續命令", mech("Command c(){ return Command.noRequirements(co -> { co.await(halt().withTimeout(Seconds.of(1))); System.out.println(1); }).named(\"x\"); }")),
- ("await raceWith 有一邊會結束", mech("Command s(){ return run(co -> stop()).named(\"s\"); } Command c(){ return Command.noRequirements(co -> { co.await(halt().raceWith(s()).named(\"r\")); System.out.println(1); }).named(\"x\"); }")),
+ ("await raceWith 有一邊會結束", mech("Command s(){ return run(co -> stop()).named(\"s\"); } Command c(){ return Command.noRequirements(co -> { co.await(halt().raceWith(Command.waitFor(Seconds.of(1)).named(\"w\")).named(\"r\")); System.out.println(1); }).named(\"x\"); }")),
  ("最後一行 await 持續命令", mech("Command c(){ return Command.noRequirements(co -> { co.await(halt()); }).named(\"x\"); }")),
  ("fork 不同機構", mech("static Command c(X a, X b){ return Command.noRequirements(co -> { co.fork(a.halt()); co.await(b.halt()); }).named(\"x\"); }")),
  ("if/else 互斥分支各自 fork 同機構", mech("static Command c(X a, boolean f){ return Command.noRequirements(co -> { if (f) { co.fork(a.halt()); } else { co.fork(a.halt()); } }).named(\"x\"); }")),
@@ -128,8 +172,8 @@ GOOD = [
  ("註解或字串提到 v2", M + "class X { /* SubsystemBase edu.wpi.first */ String s = \"import edu.wpi.first.wpilibj2.command.SubsystemBase\"; }"),
  ("sequence/parallel 正確用法", mech("Command c(){ return Command.sequence(run(co -> stop()).named(\"a\"), Command.waitFor(Seconds.of(1)).named(\"w\")).named(\"x\"); }")),
  ("專案自己的 Commands 類別", M + "class Commands { static Command a(X x){ return x.idle(); } } class X implements Mechanism { Object b = Commands.a(this); }"),
- ("CommandOpMode 正確使用 on 與 debounce", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown().debounce(Seconds.of(0.2))).onTrue(x.halt()).onFalse(x.halt()); } @Override public void close(){ super.close(); } }"),
- ("CommandOpMode 先登記再綁定", mech("") + "\n" + OP_BASE + "class T extends CommandOpMode { T(CommandGamepad g, X x){ Trigger t = g.faceDown(); on(t); t.onTrue(x.halt()); } }"),
+ ("CommandOpMode 正確使用 on 與其他條件", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ on(g.faceDown()).debounce(Seconds.of(0.2)).onTrue(x.halt()).onFalse(x.halt()); on(g.faceUp()).and(on(g.start())).onTrue(x.halt()); } @Override public void close(){ super.close(); } }")),
+ ("CommandOpMode 先存變數再綁定", opm("class T extends CommandOpMode { T(CommandGamepad g, X x){ Trigger t = on(g.faceDown()); t.onTrue(x.halt()); } }")),
  ("Mechanism 的 periodic 有手動呼叫", mech("public void periodic(){ o++; }") + "\nclass R extends org.wpilib.framework.OpModeRobot { X x = new X(); @Override public void robotPeriodic(){ Scheduler.getDefault().run(); x.periodic(); } }"),
  ("帶標籤 break outer 不誤報卡死", mech("Command c(){ return run(co -> { outer: for(;;) { while(true) { if (done()) break outer; co.yield(); } } }).named(\"x\"); }")),
  ("if 提前 return 不誤報搶機構", mech("Command ready(){ return run(co -> { while(!done()) co.yield(); }).named(\"r\"); }\n static Command c(X x, boolean f){ return Command.noRequirements(co -> { if (f) { co.fork(x.halt()); return; } co.await(x.ready()); }).named(\"x\"); }")),
@@ -138,49 +182,68 @@ GOOD = [
  ("switch 互斥分支各自建立同一機構", M + "class X implements Mechanism {} class Y { X a; Y(int m){ switch(m){ case 0: a = new X(); break; default: a = new X(); break; } } }"),
  ("if/else 互斥分支各自建立同一機構", M + "class X implements Mechanism {} class Y { X a; Y(boolean r){ if (r) { a = new X(); } else { a = new X(); } } }"),
  ("waitUntil 帶逾時正確放行", mech("Command c(){ return run(co -> { co.waitUntil(this::done, Seconds.of(1)); }).named(\"x\"); }")),
+ # --- 12/29 聯合審查指出的誤報
+ ("外圈靠固定次數的內圈讓出", mech("Command c(){ return run(co -> { while (true) { for (int i = 0; i < 25; i++) co.yield(); } }).named(\"x\"); }")),
+ ("上層類別已設預設指令", mech("X(int q){ setDefaultCommand(halt()); }") + "\nclass Y extends X { Y(){ super(1); } Command c(){ return run(co -> { setVoltage(5); co.wait(Seconds.of(1)); }).whenCanceled(this::stop).named(\"y\"); } }"),
+ ("收尾方法名稱不同但都會停", mech("void stopAll(){ stop(); } Command c(){ return run(co -> { setVoltage(5); co.wait(Seconds.of(1)); stopAll(); }).whenCanceled(this::stop).named(\"x\"); }")),
+ ("排程執行緒允許 sleep", M + "class X { void a(java.util.concurrent.ScheduledExecutorService e){ e.schedule(() -> { try { Thread.sleep(10); } catch (InterruptedException x) {} }, 1, java.util.concurrent.TimeUnit.SECONDS); } }"),
+ ("中間等過之後換動作", mech("Command up(){ return runRepeatedly(() -> setVoltage(2)).named(\"u\"); }\n static Command c(X x){ return Command.noRequirements(co -> { co.fork(x.up()); co.wait(Seconds.of(1)); co.fork(x.halt()); co.wait(Seconds.of(1)); }).named(\"x\"); }")),
+ ("一般計算迴圈", M + "class X { double wrap(double a){ while (a > Math.PI) a -= 2 * Math.PI; return a; } int sum(java.util.Iterator<Integer> it){ int s = 0; while (it.hasNext()) s += it.next(); return s; } int n(java.util.Queue<Integer> q){ int c = 0; while (!q.isEmpty()) { q.poll(); c++; } return c; } void read(java.io.BufferedReader r) throws java.io.IOException { String l; while ((l = r.readLine()) != null) { System.out.println(l); } } }"),
+ ("協程裡的純計算 do-while", mech("Command c(){ return run(co -> { int i = 0; do { i++; } while (i < 10); setVoltage(i); stop(); }).named(\"x\"); }")),
+ ("背景執行緒的無窮迴圈", M + "class X { Thread t = new Thread(() -> { while (true) { try { Thread.sleep(20); } catch (InterruptedException e) { return; } } }); }"),
+ ("腳位相同但種類不同", M + "class Y { " + PWM + " a = new " + PWM + "(3); org.wpilib.hardware.discrete.DigitalInput d = new org.wpilib.hardware.discrete.DigitalInput(3); }"),
+ ("兩台機器人用 if/else 選不同設定", M + "class Y { " + PWM + " a; Y(boolean r){ if (r) { a = new " + PWM + "(3); } else { a = new " + PWM + "(3); } } }"),
+ ("同一按鍵不同機構、放開另外綁", mech("") + "\nclass T { T(CommandGamepad g, X a, X b){ g.faceDown().whileTrue(a.halt()); g.faceDown().whileTrue(b.halt()); g.faceDown().onFalse(a.halt()); } }"),
+ ("占用上層機構再操作子機構", M + "class In implements Mechanism { " + PWM + " m; In(){ setDefaultCommand(runRepeatedly(() -> m.setThrottle(0)).named(\"s\")); } void go(){ m.setThrottle(1); } }\nclass Super implements Mechanism { final In in = new In(); Command c(){ return run(co -> { in.go(); co.park(); }).named(\"c\"); } }"),
+ ("requiring 明確占用後直接操作", M + "class In implements Mechanism { " + PWM + " m; In(){ setDefaultCommand(runRepeatedly(() -> m.setThrottle(0)).named(\"s\")); } void go(){ m.setThrottle(1); }\n static Command c(In a, In b){ return Command.requiring(a, b).executing(co -> { a.go(); b.go(); co.park(); }).named(\"c\"); } }"),
+ ("搖桿在協程迴圈裡每圈重讀", mech("Command c(CommandGamepad g){ return run(co -> { while (true) { double y = -g.getLeftY(); setVoltage(y); co.yield(); } }).named(\"x\"); }")),
+ ("寫明規則與理由的豁免", mech("Command c(){ return Command.noRequirements(co -> { co.fork(halt());\n co.await(idleFor(Seconds.of(1))); // v3ok:[搶機構] 測試用，刻意取代\n }).named(\"x\"); }")),
 ]
 
 
-def run_case(code, *extra):
-    d = pathlib.Path(tempfile.mkdtemp())
+# 這幾題的問題只存在於 Alpha 7，新版官方已修好或有新方法
+ALPHA7_ONLY = {"Alpha 8 的 whenExited", "ForkResult.awaitCompletion 缺陷", "Alpha 7 把組合條件放進 on(...)，換模式後失效"}
+
+
+def run_all(codes):
+    """一次把全部題目交給檢查器，回傳每題的報告。"""
+    root = pathlib.Path(tempfile.mkdtemp())
     try:
-        f = d / "src/main/java/first/robot/X.java"
-        f.parent.mkdir(parents=True)
-        f.write_text(code if code.startswith("package") else "package first.robot;\n" + code, encoding="utf-8")
-        r = subprocess.run([JAVA, "-jar", str(JAR), "--root", str(d), *extra], capture_output=True, text=True, encoding="utf-8")
-        return r.stdout + r.stderr.replace("Picked up", "")
+        for i, code in enumerate(codes):
+            f = root / f"{i:04d}" / "src/main/java/first/robot/X.java"
+            f.parent.mkdir(parents=True)
+            f.write_text(code if code.startswith("package") else "package first.robot;\n" + code, encoding="utf-8")
+        r = subprocess.run([JAVA, "-jar", str(JAR), "--many", str(root), *EXTRA], capture_output=True, text=True, encoding="utf-8")
+        parts = re.split(r"(?m)^=== \d{4}\n", r.stdout)[1:]
+        assert len(parts) == len(codes), r.stdout[-2000:] + r.stderr[-2000:]
+        return parts
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
-def check_bad(item):
-    name, rule, want, code = item
-    out = run_case(code)
-    items = re.findall(r"- \[(.+?)\] .*?\n  問題：(.*)\n  改法：(.*)", out)
-    ok = any(r == rule and want in p + f for r, p, f in items)
-    extra = [r for r, p, f in items if r != rule]
-    return name, ok, out, extra
+def items(out):
+    return re.findall(r"- \[(.+?)\] .*?\n  問題：(.*)\n  改法：(.*)", out)
 
 
-def check_good(item):
-    name, code = item
-    out = run_case(code)
-    ok = "必改 0、請確認 0、提醒 0" in out
-    return name, ok, out
+def main(version="2027.0.0-alpha-7"):
+    EXTRA[:] = ["--wpilib", version]
+    questions = [c for c in BAD if "alpha-7" in version or c[0] not in ALPHA7_ONLY]
+    reports = run_all([c[-1] for c in questions] + [c[-1] for c in GOOD])
+    bad = good = 0
+    for (name, rule, want, _), out in zip(questions, reports):
+        found = items(out)
+        ok = any(r == rule and want in p + f for r, p, f in found)
+        extra = sorted({r for r, _, _ in found if r != rule})
+        bad += ok
+        print("檢出" if ok else "漏掉", name, "" if ok else "\n" + out, ("  另報：" + "、".join(extra)) if ok and extra else "")
+    for (name, _), out in zip(GOOD, reports[len(questions):]):
+        ok = "必改 0、請確認 0、" in out and all(r == "逾時" for r, _, _ in items(out))  # 沒寫逾時只是提醒，不算錯
+        good += ok
+        print("正確放行" if ok else "誤報", name, "" if ok else "\n" + out)
+    print(f"\n{version}：錯誤題檢出 {bad}/{len(questions)}，正確題放行 {good}/{len(GOOD)}")
+    return bad == len(questions) and good == len(GOOD)
 
 
-workers = min(8, max(2, os.cpu_count() or 4))
-with ThreadPoolExecutor(max_workers=workers) as ex:
-    bad_results = list(ex.map(check_bad, BAD))
-    good_results = list(ex.map(check_good, GOOD))
-
-bad = good = 0
-for name, ok, out, extra in bad_results:
-    bad += ok
-    print("檢出" if ok else "漏掉", name, "" if ok else "\n" + out, ("  另報：" + "、".join(extra)) if ok and extra else "")
-for name, ok, out in good_results:
-    good += ok
-    print("正確放行" if ok else "誤報", name, "" if ok else "\n" + out)
-
-print(f"\n錯誤題檢出 {bad}/{len(BAD)}，正確題放行 {good}/{len(GOOD)}")
-sys.exit(bad != len(BAD) or good != len(GOOD))
+if __name__ == "__main__":
+    kits = sorted(p.name[7:-8] for p in (JAR.parent / "lib").glob("wpilib-*-api.jar"))
+    sys.exit(not all([main(v) for v in (sys.argv[1:] or kits)]))

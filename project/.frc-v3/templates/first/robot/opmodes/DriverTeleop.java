@@ -6,7 +6,7 @@ import first.robot.routines.ScoreRoutines;
 import org.wpilib.command3.Command;
 import org.wpilib.opmode.Teleop;
 
-/** 手動模式。按鍵綁定寫在建構子，只在這個模式有效。 */
+/** 手動模式。按鍵綁定寫在建構子，每個按鍵都包 on(...)，只在這個模式啟用中有效。 */
 @Teleop(name = "Driver Teleop")
 public class DriverTeleop extends CommandOpMode {
   public DriverTeleop(Robot robot) {
